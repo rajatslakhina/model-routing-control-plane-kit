@@ -5,7 +5,7 @@
 [![CI](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions/workflows/ci.yml)
 ![Swift 6](https://img.shields.io/badge/Swift-6-orange) ![iOS 17+ · macOS 14+](https://img.shields.io/badge/platforms-iOS%2017%2B%20%C2%B7%20macOS%2014%2B-blue)
 
-Demo app: (added after the companion repo is pushed — see below)
+**Demo app:** [model-routing-control-plane-demo-app](https://github.com/rajatslakhina/model-routing-control-plane-demo-app). A separate iOS app that depends on this package from GitHub and replays the 30 Nov retirements on three screens (with screenshots).
 
 ## Why this matters
 
