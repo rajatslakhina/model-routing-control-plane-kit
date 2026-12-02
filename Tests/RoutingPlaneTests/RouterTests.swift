@@ -1,0 +1,316 @@
+import XCTest
+@testable import RoutingPlane
+
+final class ModelRouterTests: XCTestCase {
+    // MARK: - The 30 Nov replay
+
+    /// The table an app shipped before 30 Nov, replayed against the API after that date:
+    /// Sonnet 4.5 answers 404 and Opus 4.8 rejects `speed: fast`.
+    func testShippedTableSurvivesThe30NovRetirementAndFastModeRemoval() async throws {
+        let sonnet45 = binding("fast-sonnet45", model: "claude-sonnet-4-5")
+        let haiku45 = binding("fast-haiku45", model: "claude-haiku-4-5")
+        let opusFast = binding("deep-opus48-fast", model: "claude-opus-4-8", parameters: ["speed": "fast"])
+        let opus = binding("deep-opus48", model: "claude-opus-4-8")
+        let shipped = table(version: 1, ("chat.fast", [sonnet45, haiku45]), ("reasoning.deep", [opusFast, opus]))
+        let router = try makeRouter(bakedIn: shipped)
+        let upstream = ScriptedUpstream(["fast-sonnet45": .retired, "deep-opus48-fast": .rejected])
+
+        // Round 1: both primaries fail, both fallbacks serve.
+        let chat1 = try await router.execute("chat.fast") { try await upstream.call($0) }
+        XCTAssertEqual(chat1.binding, haiku45)
+        XCTAssertEqual(chat1.attempts.map(\.outcome), [.modelUnavailable, .success])
+        let deep1 = try await router.execute("reasoning.deep") { try await upstream.call($0) }
+        XCTAssertEqual(deep1.binding, opus)
+        XCTAssertEqual(deep1.attempts.map(\.outcome), [.rejected, .success])
+
+        // Round 2: the retired model is skipped without a call; fast mode gets one more chance.
+        let chat2 = try await router.execute("chat.fast") { try await upstream.call($0) }
+        XCTAssertEqual(chat2.attempts.map(\.bindingID), ["fast-haiku45"])
+        XCTAssertEqual(chat2.plan.skipped, [SkippedCandidate(binding: sonnet45, reason: .modelRetired)])
+        let deep2 = try await router.execute("reasoning.deep") { try await upstream.call($0) }
+        XCTAssertEqual(deep2.attempts.map(\.outcome), [.rejected, .success])
+
+        // Round 3: two confirmed rejections quarantined the fast-mode binding.
+        let deep3 = try await router.execute("reasoning.deep") { try await upstream.call($0) }
+        XCTAssertEqual(deep3.attempts.map(\.bindingID), ["deep-opus48"])
+        XCTAssertEqual(deep3.plan.skipped, [SkippedCandidate(binding: opusFast, reason: .quarantined)])
+
+        let calls = await upstream.calls
+        XCTAssertEqual(calls.filter { $0 == "fast-sonnet45" }.count, 1, "the retired model is called exactly once")
+        XCTAssertEqual(calls.filter { $0 == "deep-opus48-fast" }.count, 2, "fast mode is called until the evidence threshold")
+    }
+
+    // MARK: - Failure handling
+
+    func testWhenEveryCandidateRejectsTheRequestNoBindingIsBlamed() async throws {
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])))
+        let upstream = ScriptedUpstream(["a": .rejected, "b": .rejected])
+        for _ in 0..<5 {
+            do {
+                _ = try await router.execute("chat") { try await upstream.call($0) }
+                XCTFail("expected a rejection")
+            } catch let error as RoutingError {
+                guard case .allCandidatesRejected(_, let attempts) = error else { return XCTFail("got \(error)") }
+                XCTAssertEqual(attempts.count, 2)
+            }
+        }
+        let plan = try await router.plan(for: "chat")
+        XCTAssertEqual(plan.candidates.map(\.id), ["a", "b"], "a bad request must not quarantine good bindings")
+    }
+
+    func testFatalErrorStopsTheChainAndIsRethrown() async throws {
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])))
+        let upstream = ScriptedUpstream(["a": .unauthorized])
+        do {
+            _ = try await router.execute("chat") { try await upstream.call($0) }
+            XCTFail("expected the 401 to be rethrown")
+        } catch let error as UpstreamError {
+            XCTAssertEqual(error.statusCode, 401)
+        }
+        let calls = await upstream.calls
+        XCTAssertEqual(calls, ["a"], "no other model can fix bad credentials")
+    }
+
+    func testCancellationIsRethrownWithoutTryingOthersOrBlamingTheBinding() async throws {
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])))
+        let tried = ScriptedUpstream()
+        do {
+            _ = try await router.execute("chat") { (candidate: ModelBinding) -> String in
+                _ = try await tried.call(candidate)
+                throw CancellationError()
+            }
+            XCTFail("expected cancellation")
+        } catch is CancellationError {}
+        let calls = await tried.calls
+        XCTAssertEqual(calls, ["a"])
+        let plan = try await router.plan(for: "chat")
+        XCTAssertEqual(plan.candidates.map(\.id), ["a", "b"])
+    }
+
+    func testTransientFailuresFallBackAndOpenTheBreakerAtTheThreshold() async throws {
+        let clock = ManualClock()
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])), clock: clock)
+        let upstream = ScriptedUpstream(["a": .transient(retryAfter: nil)])
+        for _ in 0..<3 {
+            let result = try await router.execute("chat") { try await upstream.call($0) }
+            XCTAssertEqual(result.binding.id, "b")
+        }
+        let plan = try await router.plan(for: "chat")
+        XCTAssertEqual(plan.candidates.map(\.id), ["b"])
+        guard case .coolingDown = plan.skipped.first?.reason else {
+            return XCTFail("expected a cooling down, got \(plan.skipped)")
+        }
+    }
+
+    func testExhaustedWhenEveryCandidateFailsTransiently() async throws {
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])))
+        let upstream = ScriptedUpstream(["a": .transient(retryAfter: nil), "b": .transient(retryAfter: 2)])
+        do {
+            _ = try await router.execute("chat") { try await upstream.call($0) }
+            XCTFail("expected exhaustion")
+        } catch let error as RoutingError {
+            guard case .exhausted(_, let attempts) = error else { return XCTFail("got \(error)") }
+            XCTAssertEqual(attempts.map(\.bindingID), ["a", "b"])
+        }
+    }
+
+    func testUnknownTierAndNoEligibleCandidateAreDistinctErrors() async throws {
+        let off = Rollout(percent: 0, salt: "s")
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a", rollout: off)])))
+        do {
+            _ = try await router.execute("missing") { $0.id.rawValue }
+            XCTFail("expected unknownTier")
+        } catch let error as RoutingError {
+            XCTAssertEqual(error, .unknownTier("missing", tableVersion: 1))
+        }
+        do {
+            _ = try await router.execute("chat") { $0.id.rawValue }
+            XCTFail("expected noEligibleCandidate")
+        } catch let error as RoutingError {
+            guard case .noEligibleCandidate(_, let skipped) = error else { return XCTFail("got \(error)") }
+            XCTAssertEqual(skipped.map(\.reason), [.outsideRolloutCohort(bucket: 58, percent: 0)])
+        }
+    }
+
+    // MARK: - Rollout
+
+    func testRolloutPercentAndMinimumVersionDecideEligibility() async throws {
+        // demo-install-0002 lands in bucket 68 for salt "canary-v2" (checked in CohortTests).
+        let routes = table(version: 1, ("chat", [
+            binding("pct68", rollout: Rollout(percent: 68, salt: "canary-v2")),
+            binding("pct69", rollout: Rollout(percent: 69, salt: "canary-v2")),
+            binding("needs16", rollout: Rollout(minimumAppVersion: try appVersion("1.6"), percent: 100, salt: "x")),
+            binding("ga"),
+        ]))
+        let oldApp = try makeRouter(bakedIn: routes, appVersion: "1.4")
+        let oldPlan = try await oldApp.plan(for: "chat")
+        XCTAssertEqual(oldPlan.candidates.map(\.id), ["pct69", "ga"])
+        XCTAssertEqual(oldPlan.skipped.map(\.reason), [
+            .outsideRolloutCohort(bucket: 68, percent: 68),
+            .appVersionBelowMinimum(try appVersion("1.6")),
+        ])
+
+        let newApp = try makeRouter(bakedIn: routes, appVersion: "1.6.0")
+        let newPlan = try await newApp.plan(for: "chat")
+        XCTAssertEqual(newPlan.candidates.map(\.id), ["pct69", "needs16", "ga"])
+    }
+
+    // MARK: - Session pinning
+
+    func testSessionStaysOnItsModelWhenANewTablePromotesAnother() async throws {
+        let signer = TestSigner()
+        let x = binding("x")
+        let y = binding("y")
+        let fetcher = StubFetcher()
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [x, y])), verifier: try signer.verifier(),
+                                          fetcher: fetcher, clock: ManualClock())
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"))
+        let upstream = ScriptedUpstream()
+
+        let first = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+        XCTAssertEqual(first.binding, x)
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 2, ("chat", [y, x])))))
+        let refreshed = await router.refreshTable()
+        XCTAssertEqual(refreshed, .updated(version: 2))
+
+        let again = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+        XCTAssertEqual(again.binding, x, "the conversation keeps its model and its prompt cache")
+        XCTAssertEqual(again.plan.honoredPin, "x")
+        let fresh = try await router.execute("chat", session: "B") { try await upstream.call($0) }
+        XCTAssertEqual(fresh.binding, y, "new conversations get the new primary")
+        let sessionless = try await router.execute("chat") { try await upstream.call($0) }
+        XCTAssertEqual(sessionless.binding, y)
+    }
+
+    func testTransientFailureServesFromFallbackButKeepsThePin() async throws {
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("x"), binding("y")])))
+        let upstream = ScriptedUpstream()
+        _ = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+
+        await upstream.set("x", .transient(retryAfter: nil))
+        let blip = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+        XCTAssertEqual(blip.binding.id, "y")
+
+        await upstream.set("x", .ok)
+        let back = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+        XCTAssertEqual(back.binding.id, "x", "the pin survived the blip")
+    }
+
+    func testPinIsDroppedWhenItsModelIsRetired() async throws {
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("x"), binding("y")])))
+        let upstream = ScriptedUpstream()
+        _ = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+        await upstream.set("x", .retired)
+        let moved = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+        XCTAssertEqual(moved.binding.id, "y")
+        XCTAssertEqual(moved.plan.honoredPin, "x", "the pin was still good when this request was planned")
+        let next = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+        XCTAssertEqual(next.plan.honoredPin, "y", "the session re-pinned as soon as its model was retired")
+        XCTAssertNil(next.plan.droppedPin)
+        let calls = await upstream.calls
+        XCTAssertEqual(calls, ["x", "x", "y", "y"])
+    }
+
+    func testPinIsDroppedWhenItsBindingLeavesTheTableOrTheRollout() async throws {
+        let signer = TestSigner()
+        let x = binding("x")
+        let xRolledBack = binding("x", rollout: Rollout(percent: 0, salt: "rollback"))
+        let y = binding("y")
+        let fetcher = StubFetcher()
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [x, y])), verifier: try signer.verifier(),
+                                          fetcher: fetcher, clock: ManualClock())
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"))
+        let upstream = ScriptedUpstream()
+
+        _ = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+        _ = try await router.execute("chat", session: "B") { try await upstream.call($0) }
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 2, ("chat", [xRolledBack, y])))))
+        let toV2 = await router.refreshTable()
+        XCTAssertEqual(toV2, .updated(version: 2))
+        let rolledBack = try await router.execute("chat", session: "A") { try await upstream.call($0) }
+        XCTAssertEqual(rolledBack.plan.droppedPin, "x", "a rollback to 0% moves pinned sessions too")
+        XCTAssertEqual(rolledBack.binding, y)
+
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 3, ("chat", [y])))))
+        let toV3 = await router.refreshTable()
+        XCTAssertEqual(toV3, .updated(version: 3))
+        let removed = try await router.execute("chat", session: "B") { try await upstream.call($0) }
+        XCTAssertEqual(removed.plan.droppedPin, "x")
+        XCTAssertEqual(removed.binding, y)
+    }
+
+    func testSessionPinsEvictTheLeastRecentlyUsedSession() {
+        var pins = SessionPins(capacity: 2)
+        pins.set("x", for: "A")
+        pins.set("x", for: "B")
+        pins.touch("A")
+        pins.set("y", for: "C")
+        XCTAssertEqual(pins.count, 2)
+        XCTAssertEqual(pins.binding(for: "A"), "x")
+        XCTAssertNil(pins.binding(for: "B"))
+        XCTAssertEqual(pins.binding(for: "C"), "y")
+        XCTAssertEqual(SessionPins(capacity: -4).capacity, 1)
+    }
+
+    func testRouterPinCapacityBoundsMemory() async throws {
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [binding("x")])), verifier: try TestSigner().verifier(),
+                                          fetcher: StubFetcher(), clock: ManualClock())
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"), pinCapacity: 8)
+        for index in 0..<50 {
+            _ = try await router.execute("chat", session: SessionID("s\(index)")) { $0.id.rawValue }
+        }
+        let count = await router.pinCount
+        XCTAssertEqual(count, 8)
+    }
+
+    // MARK: - Concurrency
+
+    func testOnlyOneConcurrentCallProbesAHalfOpenBinding() async throws {
+        let clock = ManualClock()
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])), clock: clock)
+        let upstream = ScriptedUpstream(["a": .transient(retryAfter: nil)])
+        for _ in 0..<3 { _ = try await router.execute("chat") { try await upstream.call($0) } }
+        clock.advance(60)  // past any cool-down: "a" is half-open
+
+        let gate = Gate()
+        await upstream.set("a", .gated(gate))
+        async let probe = router.execute("chat") { try await upstream.call($0) }
+        await eventually { await gate.waiting == 1 }
+
+        // While the probe is suspended, a second call must not also probe "a".
+        let concurrent = try await router.execute("chat") { try await upstream.call($0) }
+        XCTAssertEqual(concurrent.binding.id, "b")
+        XCTAssertEqual(concurrent.plan.skipped.map(\.reason), [.probeInFlight])
+
+        await gate.release()
+        let probed = try await probe
+        XCTAssertEqual(probed.binding.id, "a")
+        let plan = try await router.plan(for: "chat")
+        XCTAssertEqual(plan.candidates.map(\.id), ["a", "b"], "the successful probe closed the breaker")
+    }
+
+    func testCandidateRetiredWhileAnEarlierAttemptWasSuspendedIsNotCalled() async throws {
+        // "b" (chat) and "c" (other) share a model. While call 1 waits on "a", call 2 learns that model is gone.
+        let shipped = table(version: 1, ("chat", [binding("a"), binding("b", model: "shared")]),
+                            ("other", [binding("c", model: "shared"), binding("d")]))
+        let router = try makeRouter(bakedIn: shipped)
+        let gate = Gate()
+        let upstream = ScriptedUpstream(["a": .gatedThenTransient(gate), "c": .retired])
+
+        async let first = router.execute("chat") { try await upstream.call($0) }
+        await eventually { await gate.waiting == 1 }
+        let second = try await router.execute("other") { try await upstream.call($0) }
+        XCTAssertEqual(second.binding.id, "d")
+
+        await gate.release()
+        do {
+            _ = try await first
+            XCTFail("expected exhaustion: 'a' failed and 'b' must be skipped")
+        } catch let error as RoutingError {
+            guard case .exhausted(_, let attempts) = error else { return XCTFail("got \(error)") }
+            XCTAssertEqual(attempts.map(\.bindingID), ["a"])
+        }
+        let calls = await upstream.calls
+        XCTAssertFalse(calls.contains("b"), "the plan listed 'b', but it was re-checked after the await")
+    }
+}
