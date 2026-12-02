@@ -86,8 +86,9 @@ public protocol HealthTracking: Sendable {
 ///   immediately for at least that long.
 /// - After the cool-down exactly one request probes. Only the probe's own outcome clears the probe slot or
 ///   reopens the breaker for longer. A late result from an attempt that started before the breaker opened
-///   never frees the probe slot and never lengthens a cool-down (a late success still closes the breaker,
-///   because it is evidence).
+///   never frees the probe slot and never raises the backoff ceiling. A `Retry-After` it carries is still
+///   honoured, and a later probe failure never shortens that window. (A late success still closes the
+///   breaker, because it is evidence.)
 /// - `modelUnavailable` retires the *model*, so every binding using it is skipped.
 /// - A plain rejection changes nothing. A rejection that a later candidate then served is evidence against
 ///   the binding; `quarantineThreshold` of them, with no success in between, quarantine it.
@@ -154,7 +155,9 @@ public struct BindingHealthBook: HealthTracking {
             entry.consecutiveFailures = min(entry.consecutiveFailures + 1, 1_000)
             if isProbe || (entry.openUntil == nil && entry.consecutiveFailures >= configuration.failureThreshold) {
                 entry.openings = min(entry.openings + 1, 1_000)
-                entry.openUntil = now.addingTimeInterval(nextCooldown(openings: entry.openings))
+                let reopenAt = now.addingTimeInterval(nextCooldown(openings: entry.openings))
+                // Never shorten a window the server asked for (a Retry-After recorded while the probe was out).
+                entry.openUntil = max(entry.openUntil ?? reopenAt, reopenAt)
             }
             if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
                 let serverSays = now.addingTimeInterval(min(retryAfter, configuration.maxRetryAfter))

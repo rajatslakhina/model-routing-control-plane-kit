@@ -176,6 +176,20 @@ final class BindingHealthBookTests: XCTestCase {
         XCTAssertEqual(health.availability(of: a, at: later), .available)
     }
 
+    func testAFailedProbeNeverShortensARetryAfterRecordedWhileItWasOut() {
+        var health = book([0.5])
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
+        let probeStart = start.addingTimeInterval(2)
+        XCTAssertEqual(health.beginAttempt(on: a, at: probeStart), .probe)
+        // A late request from before the opening comes back with Retry-After: 60.
+        let late = start.addingTimeInterval(2.1)
+        health.record(.transientFailure(retryAfter: 60), for: a, reservation: .normal, at: late)
+        // The probe then fails without a header; its own cool-down (≈ 3 s) must not override the server's 60 s.
+        let probeEnd = start.addingTimeInterval(3)
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .probe, at: probeEnd)
+        XCTAssertEqual(health.availability(of: a, at: probeEnd), .coolingDown(until: late.addingTimeInterval(60)))
+    }
+
     func testLateFailuresDoNotLengthenTheNextCooldown() {
         var health = book([1.0])
         for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
