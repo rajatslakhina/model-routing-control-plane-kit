@@ -57,11 +57,11 @@ private struct ReplayScreen: View {
                             .font(.subheadline.weight(.semibold))
                     }
                 }
-                Section("Model IDs compiled into the app") {
-                    LinesView(lines: model.hardcodedLines, placeholder: "Running…")
-                }
                 Section("Same app, routing through the control plane") {
                     LinesView(lines: model.routedLines, placeholder: "Running…")
+                }
+                Section("Model IDs compiled into the app") {
+                    LinesView(lines: model.hardcodedLines, placeholder: "Running…")
                 }
             }
             .navigationTitle("30 Nov replay")

@@ -85,20 +85,29 @@ public final class RoutingPlaneDemoModel {
         }
         var routedServed = 0
         var routedTotal = 0
-        for round in 1...3 {
-            for tier in [CapabilityTier("chat.fast"), CapabilityTier("reasoning.deep")] {
+        for tier in [CapabilityTier("chat.fast"), CapabilityTier("reasoning.deep")] {
+            var trails: [String] = []
+            var servedBy: Set<String> = []
+            var tierServed = 0
+            var fellBack = false
+            for round in 1...3 {
                 routedTotal += 1
                 do {
                     let result = try await router.execute(tier) { binding in try await upstream.send(binding) }
                     routedServed += 1
-                    let trail = result.attempts.map { "\($0.bindingID) \(Self.describe($0.outcome))" }.joined(separator: " → ")
-                    let skipped = result.plan.skipped.map { "\($0.binding.id) (\(Self.describe($0.reason)))" }
-                    let detail = skipped.isEmpty ? trail : "skipped \(skipped.joined(separator: ", "))\n\(trail)"
-                    routedLines.append(line(result.attempts.count == 1 ? .success : .skipped, "#\(round) \(tier) → \(result.binding.model)", detail))
+                    tierServed += 1
+                    servedBy.insert(result.binding.model)
+                    fellBack = fellBack || result.attempts.count > 1 || !result.plan.skipped.isEmpty
+                    let skipped = result.plan.skipped.map { "skip \($0.binding.id) (\(Self.describe($0.reason)))" }
+                    let tried = result.attempts.map { "\($0.bindingID) \(Self.describe($0.outcome))" }
+                    trails.append("#\(round) " + (skipped + tried).joined(separator: " → "))
                 } catch {
-                    routedLines.append(line(.failure, "#\(round) \(tier)", Self.describe(error)))
+                    trails.append("#\(round) \(Self.describe(error))")
                 }
             }
+            let tone: DemoLine.Tone = tierServed < 3 ? .failure : (fellBack ? .skipped : .success)
+            let models = servedBy.sorted().joined(separator: ", ")
+            routedLines.append(line(tone, "\(tier) → \(models.isEmpty ? "none" : models) · \(tierServed)/3 served", trails.joined(separator: "\n")))
         }
         replaySummary = "Hard-coded: \(hardcodedServed)/\(hardcoded.count) served · Control plane: \(routedServed)/\(routedTotal) served"
     }
@@ -117,7 +126,7 @@ public final class RoutingPlaneDemoModel {
             tableLines.append(line(.failure, "Setup failed", "Could not build the router"))
             return
         }
-        await appendPlans(router: router, heading: "Cold start, offline")
+        await appendPlans(router: router, heading: "Cold start")
 
         do {
             try await service.publish(DemoServerTables.v2)
@@ -191,7 +200,7 @@ public final class RoutingPlaneDemoModel {
                 let order = plan.candidates.map(\.id.rawValue).joined(separator: " → ")
                 let skipped = plan.skipped.map { "\($0.binding.id): \(Self.describe($0.reason))" }
                 let detail = ([order.isEmpty ? "no usable candidate" : order] + skipped).joined(separator: "\n")
-                tableLines.append(line(.info, "\(heading) · v\(plan.tableVersion) (\(plan.tableSource.rawValue)) · \(tier)", detail))
+                tableLines.append(line(.info, "\(heading) · v\(plan.tableVersion) (\(Self.describe(plan.tableSource))) · \(tier)", detail))
             } catch {
                 tableLines.append(line(.failure, "\(heading) · \(tier)", Self.describe(error)))
             }
@@ -222,6 +231,14 @@ public final class RoutingPlaneDemoModel {
         case .notModified: return .info
         case .rejected: return .skipped
         case .failed: return .failure
+        }
+    }
+
+    static func describe(_ source: TableSource) -> String {
+        switch source {
+        case .bakedIn: return "baked-in"
+        case .cache: return "disk cache"
+        case .network: return "network"
         }
     }
 
