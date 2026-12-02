@@ -43,7 +43,7 @@ final class BindingHealthBookTests: XCTestCase {
         XCTAssertNil(health.beginAttempt(on: a, at: later))
 
         health.record(.transientFailure(retryAfter: nil), for: a, reservation: .probe, at: later)
-        // Fourth failure: exponent 1, ceiling 4 s, unit 1.0 → 4 s.
+        // Second opening: exponent 1, ceiling 4 s, unit 1.0 → 4 s.
         XCTAssertEqual(health.availability(of: a, at: later), .coolingDown(until: later.addingTimeInterval(4)))
     }
 
@@ -174,5 +174,17 @@ final class BindingHealthBookTests: XCTestCase {
 
         health.record(.success, for: a, reservation: .probe, at: later)
         XCTAssertEqual(health.availability(of: a, at: later), .available)
+    }
+
+    func testLateFailuresDoNotLengthenTheNextCooldown() {
+        var health = book([1.0])
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
+        // Three more requests from the same burst fail after the breaker opened.
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
+        let later = start.addingTimeInterval(10)
+        XCTAssertEqual(health.beginAttempt(on: a, at: later), .probe)
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .probe, at: later)
+        // Second opening: ceiling 4 s (jitter 1.0 → 4 s), not the 32 s that six counted failures would give.
+        XCTAssertEqual(health.availability(of: a, at: later), .coolingDown(until: later.addingTimeInterval(4)))
     }
 }

@@ -292,6 +292,28 @@ final class ModelRouterTests: XCTestCase {
         XCTAssertEqual(plan.candidates.map(\.id), ["a", "b"], "the successful probe closed the breaker")
     }
 
+    func testAFailedProbeReopensTheBreakerAndFreesTheProbeSlot() async throws {
+        // If the router handed back `.normal` instead of the probe reservation, the failed probe would leave
+        // the slot taken and "a" would be skipped as probeInFlight forever.
+        let clock = ManualClock()
+        let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])), clock: clock)
+        let upstream = ScriptedUpstream(["a": .transient(retryAfter: nil)])
+        for _ in 0..<3 { _ = try await router.execute("chat") { try await upstream.call($0) } }
+        clock.advance(60)
+
+        let probe = try await router.execute("chat") { try await upstream.call($0) }
+        XCTAssertEqual(probe.attempts.map(\.bindingID), ["a", "b"], "the probe went to a, failed, and b served")
+        let reopened = try await router.plan(for: "chat")
+        guard case .coolingDown = reopened.skipped.first?.reason else {
+            return XCTFail("expected a to be cooling down again, got \(reopened.skipped)")
+        }
+
+        clock.advance(60)
+        await upstream.set("a", .ok)
+        let recovered = try await router.execute("chat") { try await upstream.call($0) }
+        XCTAssertEqual(recovered.binding.id, "a", "the probe slot was freed, so the next probe could run")
+    }
+
     func testCandidateRetiredWhileAnEarlierAttemptWasSuspendedIsNotCalled() async throws {
         // "b" (chat) and "c" (other) share a model. While call 1 waits on "a", call 2 learns that model is gone.
         let shipped = table(version: 1, ("chat", [binding("a"), binding("b", model: "shared")]),

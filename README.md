@@ -69,7 +69,7 @@ The retired model costs one call per process; the removed parameter costs two (p
 **Stale beats older.** A stale table is still the newest verified one. The store serves it at once and revalidates in the background. It never falls back to the older baked-in copy because time passed. Automatic retries back off from 5 s to 300 s after failures; `refresh()` (on foreground, say) skips the backoff. *Trade-off:* a signed table has no expiry, so a phone that can't reach the service keeps using it. That covers the offline case, and also an attacker who blocks updates (a freeze attack). It's deliberate, because a model API rejecting a retired model is already handled per request.
 
 **Three kinds of failure, three memories.**
-- *Transient* (429, 529, 5xx, timeouts): a per-binding breaker opens after 3 consecutive failures. The cool-down's ceiling is 2 s × 2^(failures beyond the threshold), capped at 120 s. The cool-down itself uses *equal jitter* (half the ceiling fixed, half random), so the first one is 1 to 2 s, a fleet of phones doesn't retry in lockstep, and no cool-down rounds to zero. A `Retry-After` opens the breaker at once, capped at 600 s. After the cool-down, exactly one request probes. `beginAttempt` hands out a `.probe` reservation, and only that reservation's outcome can free the probe slot or reopen the breaker. A late result from a request that started before the breaker opened only moves the failure counter (`testLateResultsFromAttemptsThatStartedBeforeTheBreakerOpenedDoNotTouchTheProbe`).
+- *Transient* (429, 529, 5xx, timeouts): a per-binding breaker opens after 3 consecutive failures. The cool-down's ceiling starts at 2 s and doubles each time a probe fails and the breaker reopens, capped at 120 s. The cool-down itself uses *equal jitter* (half the ceiling fixed, half random), so the first one is 1 to 2 s, a fleet of phones doesn't retry in lockstep, and no cool-down rounds to zero. A `Retry-After` opens the breaker at once, capped at 600 s. After the cool-down, exactly one request probes. `beginAttempt` hands out a `.probe` reservation, and only that reservation's outcome can free the probe slot or reopen the breaker. A late result from a request that started before the breaker opened never frees the probe slot and never lengthens a cool-down (`testLateResultsFromAttemptsThatStartedBeforeTheBreakerOpenedDoNotTouchTheProbe`, `testLateFailuresDoNotLengthenTheNextCooldown`).
 - *Model unavailable* (404 `not_found_error`): the **model** is retired for the process. Every binding that uses it is skipped, even if a table lists it again.
 - *Rejected* (other 4xx): a 400 might be the caller's request or this binding's parameter. The router doesn't guess. It tries the next candidate. If a later candidate serves the **same request**, that is evidence against the rejecting binding. Two such confirmations, with no success in between, quarantine it. If every candidate rejects, the request is at fault: the router throws `allCandidatesRejected` and blames no binding.
 - *Fatal* (401, 403) and *cancellation* stop the chain and rethrow the original error. No other model fixes bad credentials.
@@ -78,7 +78,7 @@ The retired model costs one call per process; the removed parameter costs two (p
 
 **Concurrency.** Both the store and the router are actors. `execute` suspends once per attempt, and other calls run during that suspension. So the router doesn't trust anything it read before the `await`: it re-reserves each binding with `beginAttempt` immediately before using it. That is also how the half-open probe stays single: a second concurrent call sees `probeInFlight` and falls through to the next candidate (`testOnlyOneConcurrentCallProbesAHalfOpenBinding`). Breaker state is pruned only when the table version moves forward, so a `plan()` that resumes holding an older snapshot can't wipe state for bindings in the newer one. Refreshes are single-flight: eight concurrent `refresh()` calls make one network request (`testConcurrentRefreshesShareOneNetworkRequest`).
 
-**Bounded by construction.** Tables are size-limited. Breaker state is pruned to the current table's bindings whenever the table version changes. Pins are LRU-bounded. The retired-model set has a backstop cap. Arithmetic that could trap is clamped: failure counters saturate, backoff exponents are capped, jitter and `Retry-After` reject non-finite values, and cohort buckets come from `UInt64 % 100`.
+**Bounded by construction.** Tables are size-limited. Breaker state is pruned to the current table's bindings whenever the table version moves forward. Pins are LRU-bounded. The retired-model set has a backstop cap. Arithmetic that could trap is clamped: failure counters saturate, backoff exponents are capped, jitter and `Retry-After` reject non-finite values, and cohort buckets come from `UInt64 % 100`.
 
 ## Capacity, back of the envelope
 
@@ -104,7 +104,7 @@ These are assumptions to argue with, not measurements. Take 10 M daily installs,
 ## Usage
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/model-routing-control-plane-kit.git", from: "2.0.0")
+.package(url: "https://github.com/rajatslakhina/model-routing-control-plane-kit.git", from: "2.0.2")
 ```
 
 ```swift
@@ -140,7 +140,7 @@ Your networking layer throws `UpstreamError(statusCode:errorType:message:retryAf
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test` (67 XCTest tests) on macOS, plus `xcodebuild` for the iOS Simulator. CI runs the same commands on every push: see the [Actions tab](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions).
+- `swift build -Xswiftc -warnings-as-errors` and `swift test` (69 XCTest tests) on macOS, plus `xcodebuild` for the iOS Simulator. CI runs the same commands on every push to `main` and on every pull request: see the [Actions tab](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions).
 - **Negative controls.** The properties this README leans on (stable cohort hashing, tamper rejection, sticky retirement) are checked by functions in `PropertyChecks.swift`. `NegativeControlTests` runs each check against a deliberately broken implementation: the per-process `Hasher`, a verifier that skips the signature, and a health tracker that treats 404 as transient. Each check must report violations, so none of them can pass vacuously.
 
 ## License

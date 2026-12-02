@@ -80,18 +80,23 @@ public protocol HealthTracking: Sendable {
 
 /// Circuit breakers per binding, plus a process-wide set of retired models.
 ///
-/// - A transient failure counts toward the breaker. At `failureThreshold` consecutive failures it opens
-///   for an exponentially growing cool-down with equal jitter (half fixed, half random), so a fleet of
-///   phones doesn't retry in lockstep. A `Retry-After` opens it immediately for at least that long.
+/// - A transient failure counts toward the breaker. At `failureThreshold` consecutive failures it opens.
+///   Each failed probe reopens it with the cool-down ceiling doubled, and the cool-down uses equal jitter
+///   (half fixed, half random), so a fleet of phones doesn't retry in lockstep. A `Retry-After` opens it
+///   immediately for at least that long.
 /// - After the cool-down exactly one request probes. Only the probe's own outcome clears the probe slot or
-///   reopens the breaker for longer; a late result from an attempt that started before the breaker opened
-///   only moves the failure counter (a late success still closes the breaker, because it is evidence).
+///   reopens the breaker for longer. A late result from an attempt that started before the breaker opened
+///   never frees the probe slot and never lengthens a cool-down (a late success still closes the breaker,
+///   because it is evidence).
 /// - `modelUnavailable` retires the *model*, so every binding using it is skipped.
 /// - A plain rejection changes nothing. A rejection that a later candidate then served is evidence against
 ///   the binding; `quarantineThreshold` of them, with no success in between, quarantine it.
 public struct BindingHealthBook: HealthTracking {
     struct Entry: Sendable, Equatable {
         var consecutiveFailures = 0
+        /// How many times the breaker has opened (first opening plus each failed probe) since the last success.
+        /// Only this drives the cool-down length, so late results from a burst can't lengthen it.
+        var openings = 0
         var openUntil: Date?
         var probeInFlight = false
         var confirmedRejections = 0
@@ -148,7 +153,8 @@ public struct BindingHealthBook: HealthTracking {
         case .transientFailure(let retryAfter):
             entry.consecutiveFailures = min(entry.consecutiveFailures + 1, 1_000)
             if isProbe || (entry.openUntil == nil && entry.consecutiveFailures >= configuration.failureThreshold) {
-                entry.openUntil = now.addingTimeInterval(nextCooldown(consecutiveFailures: entry.consecutiveFailures))
+                entry.openings = min(entry.openings + 1, 1_000)
+                entry.openUntil = now.addingTimeInterval(nextCooldown(openings: entry.openings))
             }
             if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
                 let serverSays = now.addingTimeInterval(min(retryAfter, configuration.maxRetryAfter))
@@ -169,8 +175,9 @@ public struct BindingHealthBook: HealthTracking {
     }
 
     /// Equal jitter: half the ceiling is fixed, half is random, so the delay is never near zero.
-    private mutating func nextCooldown(consecutiveFailures: Int) -> TimeInterval {
-        let exponent = Double(min(max(consecutiveFailures - configuration.failureThreshold, 0), 20))
+    /// The ceiling is `baseCooldown × 2^(openings − 1)`, capped at `maxCooldown`.
+    private mutating func nextCooldown(openings: Int) -> TimeInterval {
+        let exponent = Double(min(max(openings - 1, 0), 20))
         let ceiling = min(configuration.maxCooldown, configuration.baseCooldown * pow(2, exponent))
         let unit = random.nextUnit()
         let jitter = unit.isFinite ? min(max(unit, 0), 1) : 0.5
