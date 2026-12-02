@@ -61,11 +61,15 @@ public enum RoutingError: Error, Equatable, Sendable {
 /// at the top, because switching models mid-conversation throws away the prompt cache. A transient failure
 /// serves that one request from a fallback but keeps the pin. The pin is dropped only when its binding leaves
 /// the table, falls out of the install's rollout, or fails permanently (model retired or quarantined).
+///
+/// Time: the router times breaker cool-downs and `Retry-After` holds with `clock`, which defaults to
+/// ``MonotonicClock`` so that changes to the device's wall clock can't shorten or stretch them.
 public actor ModelRouter {
     private let store: RoutingTableStore
     private let context: ClientContext
     private let classifier: any FailureClassifying
-    private let clock: any RoutingClock
+    /// Times breaker cool-downs and holds. Internal so tests can check the default.
+    let clock: any RoutingClock
     private var health: any HealthTracking
     private var pins: SessionPins
     private var healthTableVersion: UInt64?
@@ -75,7 +79,7 @@ public actor ModelRouter {
         context: ClientContext,
         classifier: any FailureClassifying = DefaultFailureClassifier(),
         health: any HealthTracking = BindingHealthBook(),
-        clock: any RoutingClock = SystemClock(),
+        clock: any RoutingClock = MonotonicClock(),
         pinCapacity: Int = 512
     ) {
         self.store = store

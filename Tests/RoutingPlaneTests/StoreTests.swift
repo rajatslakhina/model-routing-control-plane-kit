@@ -164,6 +164,19 @@ final class RoutingTableStoreTests: XCTestCase {
         await eventually { await fetcher.calls == 2 }
     }
 
+    func testMonotonicClockNeverGoesBackwardsAndTracksElapsedTime() async throws {
+        let clock = MonotonicClock()
+        var previous = clock.now()
+        for _ in 0..<1_000 {
+            let next = clock.now()
+            XCTAssertGreaterThanOrEqual(next, previous)
+            previous = next
+        }
+        let before = clock.now()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertGreaterThanOrEqual(clock.now().timeIntervalSince(before), 0.04)
+    }
+
     func testRetryDelayGrowsAndIsCapped() {
         XCTAssertEqual(RoutingTableStore.retryDelay(afterFailures: 0), 5)
         XCTAssertEqual(RoutingTableStore.retryDelay(afterFailures: 1), 5)

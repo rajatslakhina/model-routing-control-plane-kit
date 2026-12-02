@@ -83,8 +83,10 @@ public protocol HealthTracking: Sendable {
 /// - A transient failure counts toward the breaker. At `failureThreshold` consecutive failures it opens.
 ///   Each failed probe reopens it with the cool-down ceiling doubled, and the cool-down uses equal jitter
 ///   (half fixed, half random), so a fleet of phones doesn't retry in lockstep. A `Retry-After` opens it
-///   immediately for at least that long, and also sets a server hold that nothing but its own expiry ends:
-///   not a late success, not a later probe failure.
+///   immediately for at least that long, and also sets a server hold that neither a late success nor a later
+///   probe failure ends; only its expiry does. Under an injected wall clock, a backwards jump that puts the
+///   deadline more than a minute beyond the longest one the book can record makes it ignored until the next
+///   recorded outcome clears it (see `pending(_:at:)`).
 /// - After the cool-down exactly one request probes. Only the probe's own outcome clears the probe slot or
 ///   reopens the breaker for longer. A late result from an attempt that started before the breaker opened
 ///   never frees the probe slot and never raises the backoff ceiling. A `Retry-After` it carries is still
@@ -154,6 +156,9 @@ public struct BindingHealthBook: HealthTracking {
         at now: Date
     ) {
         var entry = entries[binding.id] ?? Entry()
+        // Normalise deadlines a backwards clock jump pushed beyond any cap, so new deadlines aren't folded into them.
+        if let open = entry.openUntil, open > now, pending(open, at: now) == nil { entry.openUntil = now }
+        if entry.serverHoldUntil != nil, pending(entry.serverHoldUntil, at: now) == nil { entry.serverHoldUntil = nil }
         let isProbe = reservation == .probe
         if isProbe { entry.probeInFlight = false }
         switch outcome {
@@ -162,7 +167,7 @@ public struct BindingHealthBook: HealthTracking {
             // keeps its slot: otherwise it could return in a later cycle and clear the next probe's slot.
             // A server's Retry-After also outlives a late success: only time ends it.
             let outstandingProbe = entry.probeInFlight
-            let hold = entry.serverHoldUntil.flatMap { $0 > now ? $0 : nil }
+            let hold = pending(entry.serverHoldUntil, at: now)
             entry = Entry()
             entry.probeInFlight = outstandingProbe
             entry.serverHoldUntil = hold
@@ -174,7 +179,8 @@ public struct BindingHealthBook: HealthTracking {
                 // Never shorten a window the server asked for (a Retry-After recorded while the probe was out).
                 entry.openUntil = max(entry.openUntil ?? reopenAt, reopenAt)
             }
-            if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
+            // A cap of 0 means "ignore Retry-After"; it must not turn into an instant half-open breaker.
+            if let retryAfter, retryAfter.isFinite, min(retryAfter, configuration.maxRetryAfter) > 0 {
                 let serverSays = now.addingTimeInterval(min(retryAfter, configuration.maxRetryAfter))
                 entry.openUntil = max(entry.openUntil ?? serverSays, serverSays)
                 entry.serverHoldUntil = max(entry.serverHoldUntil ?? serverSays, serverSays)
@@ -191,14 +197,20 @@ public struct BindingHealthBook: HealthTracking {
 
     /// A deadline that is still in the future, or `nil` once it has passed.
     ///
-    /// No deadline is ever recorded further ahead than `max(maxCooldown, maxRetryAfter)`. One that is further
-    /// ahead than that means the wall clock jumped backwards, so it counts as passed instead of parking the
-    /// binding for the length of the jump.
+    /// A fallback for callers who drive the book with a wall clock (``ModelRouter`` uses ``MonotonicClock`` by
+    /// default, which can't jump). No deadline is ever recorded further ahead than `max(maxCooldown,
+    /// maxRetryAfter)`. While one lies more than `clockSlack` beyond that, the wall clock must have jumped
+    /// backwards, so it is ignored rather than parking the binding. The next outcome recorded for the binding
+    /// clears it. If none is recorded before the clock catches up, the stale deadline applies again for at most
+    /// that bound plus `clockSlack`. The slack keeps a small clock step (NTP) from erasing a hold recorded right at the cap.
     private func pending(_ deadline: Date?, at now: Date) -> Date? {
         guard let deadline, now < deadline else { return nil }
-        let bound = max(configuration.maxCooldown, configuration.maxRetryAfter)
+        let bound = max(configuration.maxCooldown, configuration.maxRetryAfter) + Self.clockSlack
         return deadline.timeIntervalSince(now) > bound ? nil : deadline
     }
+
+    /// How far a backwards clock step may go before a recorded deadline is treated as a jump artefact.
+    static let clockSlack: TimeInterval = 60
 
     public mutating func retain(only bindingIDs: Set<BindingID>) {
         entries = entries.filter { bindingIDs.contains($0.key) }

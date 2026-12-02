@@ -1,6 +1,7 @@
 import Foundation
 
-/// Wall-clock time, injected so tests can control it.
+/// A source of the current time, injected so tests can control it. `SystemClock` is wall-clock time;
+/// `MonotonicClock` never moves backwards.
 public protocol RoutingClock: Sendable {
     func now() -> Date
 }
@@ -8,6 +9,24 @@ public protocol RoutingClock: Sendable {
 public struct SystemClock: RoutingClock {
     public init() {}
     public func now() -> Date { Date() }
+}
+
+/// Time that never moves backwards, for breaker cool-downs and `Retry-After` holds.
+///
+/// The user or NTP can change the wall clock at any moment; `ContinuousClock` can't be changed and keeps
+/// counting while the device sleeps. The dates it returns are anchored to the wall clock once, when the process
+/// first uses this type, so they read as roughly real times (in a `SkipReason.coolingDown(until:)`, say) but
+/// are only compared and subtracted inside the process, never persisted.
+public struct MonotonicClock: RoutingClock {
+    private static let origin = (instant: ContinuousClock.now, date: Date())
+
+    public init() {}
+
+    public func now() -> Date {
+        let elapsed = ContinuousClock.now - Self.origin.instant
+        let (seconds, attoseconds) = elapsed.components
+        return Self.origin.date.addingTimeInterval(Double(seconds) + Double(attoseconds) / 1e18)
+    }
 }
 
 /// A source of uniformly distributed values in `0..<1`, injected so jitter is testable.

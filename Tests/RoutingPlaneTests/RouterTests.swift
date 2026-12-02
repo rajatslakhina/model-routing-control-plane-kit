@@ -273,6 +273,32 @@ final class ModelRouterTests: XCTestCase {
         XCTAssertEqual(relisted.candidates.map(\.id), ["b", "c"], "b's quarantine was forgotten when v2 dropped it")
     }
 
+    func testRouterTimesBreakersWithAMonotonicClockByDefault() async throws {
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [binding("a")])),
+                                          verifier: try TestSigner().verifier(), fetcher: StubFetcher())
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"))
+        let clock = await router.clock
+        XCTAssertTrue(clock is MonotonicClock, "a wall clock here would let device clock changes move cool-downs")
+    }
+
+    func testBreakerTimingUsesTheInjectedRouterClock() async throws {
+        // The store's wall clock jumps back an hour; the breaker, timed by the router's own clock, is unaffected.
+        let wall = ManualClock()
+        let breakerClock = ManualClock()
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])),
+                                          verifier: try TestSigner().verifier(), fetcher: StubFetcher(), clock: wall)
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"),
+                                 health: BindingHealthBook(random: SequenceRandom([0.5])), clock: breakerClock)
+        let upstream = ScriptedUpstream(["a": .transient(retryAfter: 30)])
+        _ = try await router.execute("chat") { try await upstream.call($0) }
+        wall.advance(-3_600)
+        let plan = try await router.plan(for: "chat")
+        XCTAssertEqual(plan.skipped.map(\.reason), [.coolingDown(until: breakerClock.now().addingTimeInterval(30))])
+        breakerClock.advance(31)
+        let after = try await router.plan(for: "chat")
+        XCTAssertEqual(after.candidates.map(\.id), ["a", "b"])
+    }
+
     func testSessionPinsEvictTheLeastRecentlyUsedSession() {
         var pins = SessionPins(capacity: 2)
         pins.set("x", for: "A")

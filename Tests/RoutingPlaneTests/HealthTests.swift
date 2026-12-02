@@ -241,6 +241,44 @@ final class BindingHealthBookTests: XCTestCase {
         XCTAssertEqual(held.availability(of: a, at: slightlyEarlier), .coolingDown(until: start.addingTimeInterval(60)))
     }
 
+    func testAfterABackwardsClockJumpAFailedProbeReopensAndANewRetryAfterIsHonoured() {
+        var health = book([1.0])
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
+        let jumped = start.addingTimeInterval(-3_600)
+        XCTAssertEqual(health.beginAttempt(on: a, at: jumped), .probe)
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .probe, at: jumped)
+        XCTAssertEqual(health.availability(of: a, at: jumped), .coolingDown(until: jumped.addingTimeInterval(4)))
+
+        var held = book([1.0])
+        // The breaker is open with a far deadline (from before the jump) when a new 429 arrives.
+        held.record(.transientFailure(retryAfter: 300), for: a, reservation: .normal, at: start)
+        held.record(.transientFailure(retryAfter: 30), for: a, reservation: .normal, at: jumped)
+        XCTAssertEqual(held.availability(of: a, at: jumped), .coolingDown(until: jumped.addingTimeInterval(30)),
+                       "the new Retry-After is measured from the corrected time, not folded into the old deadline")
+        // A late success then closes the breaker, but the new hold must survive it.
+        let later = jumped.addingTimeInterval(1)
+        held.record(.success, for: a, reservation: .normal, at: later)
+        XCTAssertEqual(held.availability(of: a, at: later), .coolingDown(until: jumped.addingTimeInterval(30)),
+                       "a late success keeps the new hold")
+    }
+
+    func testASmallClockStepKeepsAHoldRecordedAtTheCap() {
+        var health = book([0.5])
+        health.record(.transientFailure(retryAfter: 10_000), for: a, reservation: .normal, at: start)  // clamped to 600 s
+        let capped = start.addingTimeInterval(600)
+        XCTAssertEqual(health.availability(of: a, at: start.addingTimeInterval(-1)), .coolingDown(until: capped),
+                       "a one-second NTP step must not erase a hold at the cap")
+        XCTAssertEqual(health.availability(of: a, at: start.addingTimeInterval(-59)), .coolingDown(until: capped))
+        XCTAssertEqual(health.availability(of: a, at: start.addingTimeInterval(-120)), .probeAvailable,
+                       "beyond the one-minute slack it is a clock jump, and the deadline counts as passed")
+    }
+
+    func testARetryAfterCapOfZeroIgnoresRetryAfter() {
+        var health = BindingHealthBook(configuration: BreakerConfiguration(maxRetryAfter: 0), random: SequenceRandom([0.5]))
+        health.record(.transientFailure(retryAfter: 30), for: a, reservation: .normal, at: start)
+        XCTAssertEqual(health.availability(of: a, at: start), .available, "one failure below the threshold, Retry-After ignored")
+    }
+
     func testLateFailuresDoNotLengthenTheNextCooldown() {
         var health = book([1.0])
         for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
