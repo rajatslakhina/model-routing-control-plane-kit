@@ -73,6 +73,13 @@ public struct AppVersion: Comparable, Hashable, Sendable, Codable, CustomStringC
         components = parsed
     }
 
+    /// A version from numeric parts. Negative parts are clamped to zero, so this cannot fail.
+    public init(_ major: Int, _ minor: Int = 0, _ patch: Int = 0) {
+        var parts = [max(0, major), max(0, minor), max(0, patch)]
+        while parts.count > 1, parts.last == 0 { parts.removeLast() }
+        components = parts
+    }
+
     public static func < (lhs: AppVersion, rhs: AppVersion) -> Bool {
         let count = max(lhs.components.count, rhs.components.count)
         for index in 0..<count {

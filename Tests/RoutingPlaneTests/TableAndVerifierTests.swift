@@ -11,6 +11,12 @@ final class AppVersionTests: XCTestCase {
         XCTAssertLessThan(try appVersion("0"), try appVersion("0.0.1"))
     }
 
+    func testNumericInitializerMatchesParsingAndClampsNegatives() throws {
+        XCTAssertEqual(AppVersion(1, 4), try appVersion("1.4.0"))
+        XCTAssertEqual(AppVersion(2, 0, 1).description, "2.0.1")
+        XCTAssertEqual(AppVersion(-3, -1, -9), try appVersion("0"))
+    }
+
     func testMalformedVersionsAreRejectedRatherThanTrapping() {
         for bad in ["", ".", "1.", "1..2", "-1", "1.a", "1.2.3.4.5", " 1", "1.٣", "99999999999999999999999"] {
             XCTAssertNil(AppVersion(bad), "expected nil for '\(bad)'")
