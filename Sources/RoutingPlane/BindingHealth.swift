@@ -124,11 +124,12 @@ public struct BindingHealthBook: HealthTracking {
         if retiredModels.contains(binding.model) { return .modelRetired }
         let entry = entries[binding.id] ?? Entry()
         if entry.confirmedRejections >= configuration.quarantineThreshold { return .quarantined }
-        if let hold = entry.serverHoldUntil, now < hold {
-            return .coolingDown(until: max(entry.openUntil ?? hold, hold))
+        let openUntil = pending(entry.openUntil, at: now)
+        if let hold = pending(entry.serverHoldUntil, at: now) {
+            return .coolingDown(until: max(openUntil ?? hold, hold))
         }
-        if let until = entry.openUntil {
-            if now < until { return .coolingDown(until: until) }
+        if entry.openUntil != nil {
+            if let until = openUntil { return .coolingDown(until: until) }
             return entry.probeInFlight ? .probeInFlight : .probeAvailable
         }
         return .available
@@ -186,6 +187,17 @@ public struct BindingHealthBook: HealthTracking {
             entry.confirmedRejections = min(entry.confirmedRejections + 1, 1_000)
         }
         entries[binding.id] = entry
+    }
+
+    /// A deadline that is still in the future, or `nil` once it has passed.
+    ///
+    /// No deadline is ever recorded further ahead than `max(maxCooldown, maxRetryAfter)`. One that is further
+    /// ahead than that means the wall clock jumped backwards, so it counts as passed instead of parking the
+    /// binding for the length of the jump.
+    private func pending(_ deadline: Date?, at now: Date) -> Date? {
+        guard let deadline, now < deadline else { return nil }
+        let bound = max(configuration.maxCooldown, configuration.maxRetryAfter)
+        return deadline.timeIntervalSince(now) > bound ? nil : deadline
     }
 
     public mutating func retain(only bindingIDs: Set<BindingID>) {

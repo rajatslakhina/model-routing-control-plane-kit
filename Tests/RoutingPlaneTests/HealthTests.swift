@@ -225,6 +225,22 @@ final class BindingHealthBookTests: XCTestCase {
         XCTAssertEqual(health.beginAttempt(on: a, at: start.addingTimeInterval(60)), .normal, "closed again once the hold expires")
     }
 
+    func testClockJumpingBackwardsCannotParkAnOpenBreakerOrAServerHold() {
+        var breaker = book([0.5])
+        for _ in 0..<3 { breaker.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
+        let anHourEarlier = start.addingTimeInterval(-3_600)
+        XCTAssertEqual(breaker.availability(of: a, at: anHourEarlier), .probeAvailable,
+                       "a 1.5 s cool-down now looks an hour away; that can only be a clock jump")
+
+        var held = book([0.5])
+        held.record(.transientFailure(retryAfter: 60), for: a, reservation: .normal, at: start)
+        held.record(.success, for: a, reservation: .normal, at: start)  // breaker closed; only the server hold remains
+        XCTAssertEqual(held.availability(of: a, at: anHourEarlier), .available)
+        // A small jump still leaves the hold in force: 60 s + 30 s is within the 600 s Retry-After cap.
+        let slightlyEarlier = start.addingTimeInterval(-30)
+        XCTAssertEqual(held.availability(of: a, at: slightlyEarlier), .coolingDown(until: start.addingTimeInterval(60)))
+    }
+
     func testLateFailuresDoNotLengthenTheNextCooldown() {
         var health = book([1.0])
         for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
