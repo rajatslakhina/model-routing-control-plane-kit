@@ -94,10 +94,18 @@ final class ModelRouterTests: XCTestCase {
         let clock = ManualClock()
         let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])), clock: clock)
         let upstream = ScriptedUpstream(["a": .transient(retryAfter: nil)])
-        for _ in 0..<3 {
+        for round in 0..<3 {
             let result = try await router.execute("chat") { try await upstream.call($0) }
             XCTAssertEqual(result.binding.id, "b")
+            if round < 2 {
+                // Below the threshold the breaker stays closed. A router that recorded these as probe outcomes
+                // would open it after the first failure.
+                let stillClosed = try await router.plan(for: "chat")
+                XCTAssertEqual(stillClosed.candidates.map(\.id), ["a", "b"], "after failure \(round + 1)")
+            }
         }
+        let calls = await upstream.calls
+        XCTAssertEqual(calls, ["a", "b", "a", "b", "a", "b"])
         let plan = try await router.plan(for: "chat")
         XCTAssertEqual(plan.candidates.map(\.id), ["b"])
         guard case .coolingDown = plan.skipped.first?.reason else {

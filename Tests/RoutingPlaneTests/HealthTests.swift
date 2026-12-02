@@ -212,6 +212,19 @@ final class BindingHealthBookTests: XCTestCase {
         XCTAssertNil(health.beginAttempt(on: a, at: t3), "still exactly one probe at a time")
     }
 
+    func testALateSuccessDoesNotCutAServerRetryAfterShort() {
+        var health = book([0.5])
+        XCTAssertEqual(health.beginAttempt(on: a, at: start), .normal)  // a long streaming call starts
+        health.record(.transientFailure(retryAfter: 60), for: a, reservation: .normal, at: start)  // another call gets a 429
+        // One second later the streaming call, which began before the 429, succeeds.
+        let late = start.addingTimeInterval(1)
+        health.record(.success, for: a, reservation: .normal, at: late)
+        XCTAssertEqual(health.availability(of: a, at: late), .coolingDown(until: start.addingTimeInterval(60)),
+                       "the breaker closed, but the server's 60 s still stands")
+        XCTAssertNil(health.beginAttempt(on: a, at: start.addingTimeInterval(59)))
+        XCTAssertEqual(health.beginAttempt(on: a, at: start.addingTimeInterval(60)), .normal, "closed again once the hold expires")
+    }
+
     func testLateFailuresDoNotLengthenTheNextCooldown() {
         var health = book([1.0])
         for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }

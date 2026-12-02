@@ -83,7 +83,8 @@ public protocol HealthTracking: Sendable {
 /// - A transient failure counts toward the breaker. At `failureThreshold` consecutive failures it opens.
 ///   Each failed probe reopens it with the cool-down ceiling doubled, and the cool-down uses equal jitter
 ///   (half fixed, half random), so a fleet of phones doesn't retry in lockstep. A `Retry-After` opens it
-///   immediately for at least that long.
+///   immediately for at least that long, and also sets a server hold that nothing but its own expiry ends:
+///   not a late success, not a later probe failure.
 /// - After the cool-down exactly one request probes. Only the probe's own outcome clears the probe slot or
 ///   reopens the breaker for longer. A late result from an attempt that started before the breaker opened
 ///   never frees the probe slot and never raises the backoff ceiling. A `Retry-After` it carries is still
@@ -99,6 +100,9 @@ public struct BindingHealthBook: HealthTracking {
         /// Only this drives the cool-down length, so late results from a burst can't lengthen it.
         var openings = 0
         var openUntil: Date?
+        /// The latest `Retry-After` deadline. Survives a late success, which closes the breaker but must not
+        /// send traffic back before the server allowed it.
+        var serverHoldUntil: Date?
         var probeInFlight = false
         var confirmedRejections = 0
     }
@@ -120,6 +124,9 @@ public struct BindingHealthBook: HealthTracking {
         if retiredModels.contains(binding.model) { return .modelRetired }
         let entry = entries[binding.id] ?? Entry()
         if entry.confirmedRejections >= configuration.quarantineThreshold { return .quarantined }
+        if let hold = entry.serverHoldUntil, now < hold {
+            return .coolingDown(until: max(entry.openUntil ?? hold, hold))
+        }
         if let until = entry.openUntil {
             if now < until { return .coolingDown(until: until) }
             return entry.probeInFlight ? .probeInFlight : .probeAvailable
@@ -152,9 +159,12 @@ public struct BindingHealthBook: HealthTracking {
         case .success:
             // A success closes the breaker. If it is a late ordinary result while a probe is still out, that probe
             // keeps its slot: otherwise it could return in a later cycle and clear the next probe's slot.
+            // A server's Retry-After also outlives a late success: only time ends it.
             let outstandingProbe = entry.probeInFlight
+            let hold = entry.serverHoldUntil.flatMap { $0 > now ? $0 : nil }
             entry = Entry()
             entry.probeInFlight = outstandingProbe
+            entry.serverHoldUntil = hold
         case .transientFailure(let retryAfter):
             entry.consecutiveFailures = min(entry.consecutiveFailures + 1, 1_000)
             if isProbe || (entry.openUntil == nil && entry.consecutiveFailures >= configuration.failureThreshold) {
@@ -166,6 +176,7 @@ public struct BindingHealthBook: HealthTracking {
             if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
                 let serverSays = now.addingTimeInterval(min(retryAfter, configuration.maxRetryAfter))
                 entry.openUntil = max(entry.openUntil ?? serverSays, serverSays)
+                entry.serverHoldUntil = max(entry.serverHoldUntil ?? serverSays, serverSays)
             }
         case .modelUnavailable:
             if retiredModels.count < Self.maxRetiredModels { retiredModels.insert(binding.model) }
