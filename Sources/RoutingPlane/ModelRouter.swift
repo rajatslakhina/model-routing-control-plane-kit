@@ -73,6 +73,11 @@ public actor ModelRouter {
     private var health: any HealthTracking
     private var pins: SessionPins
     private var healthTableVersion: UInt64?
+    /// The binding IDs of the newest table health state was pruned to (`nil` before the first plan).
+    private var trackedBindingIDs: Set<BindingID>?
+    /// For each binding the newest table lists, the table version from which it has been listed without a gap.
+    /// Bounded by the table's size.
+    private var listedSince: [BindingID: UInt64] = [:]
 
     public init(
         store: RoutingTableStore,
@@ -101,7 +106,14 @@ public actor ModelRouter {
         // must not wipe state for bindings that exist only in the newer table.
         if healthTableVersion.map({ table.version > $0 }) ?? true {
             health.retain(only: table.bindingIDs)
+            let previous = trackedBindingIDs ?? []
+            var updated: [BindingID: UInt64] = [:]
+            for id in table.bindingIDs {
+                updated[id] = previous.contains(id) ? (listedSince[id] ?? table.version) : table.version
+            }
+            listedSince = updated
             healthTableVersion = table.version
+            trackedBindingIDs = table.bindingIDs
         }
         guard let route = table.route(for: tier) else {
             throw .unknownTier(tier, tableVersion: table.version)
@@ -167,12 +179,15 @@ public actor ModelRouter {
             try Task.checkCancellation()
             // Earlier attempts suspended; another call may have tripped or probed this binding since planning.
             guard let reservation = health.beginAttempt(on: binding, at: clock.now()) else { continue }
+            let reservedUnder = listedSince[binding.id]
             do {
                 let value = try await operation(binding)
                 let now = clock.now()
-                health.record(.success, for: binding, reservation: reservation, at: now)
+                recordOutcome(.success, for: binding, reservation: reservation, reservedUnder: reservedUnder,
+                              plannedUnder: plan.tableVersion, at: now)
                 for rejecting in rejectedBy {
-                    health.record(.rejectionConfirmedByFallback, for: rejecting, reservation: .normal, at: now)
+                    recordOutcome(.rejectionConfirmedByFallback, for: rejecting, reservation: .normal, reservedUnder: nil,
+                                  plannedUnder: plan.tableVersion, at: now)
                 }
                 attempts.append(Attempt(bindingID: binding.id, model: binding.model, outcome: .success))
                 if let session { pinAfterSuccess(session: session, servedBy: binding, plan: plan) }
@@ -182,7 +197,8 @@ public actor ModelRouter {
                 let outcome: AttemptOutcome
                 switch classifier.classify(error) {
                 case .cancelled, .fatal:
-                    health.record(.abandoned, for: binding, reservation: reservation, at: now)
+                    recordOutcome(.abandoned, for: binding, reservation: reservation, reservedUnder: reservedUnder,
+                                  plannedUnder: plan.tableVersion, at: now)
                     throw error
                 case .modelUnavailable:
                     outcome = .modelUnavailable
@@ -192,7 +208,8 @@ public actor ModelRouter {
                 case .transient(let retryAfter):
                     outcome = .transientFailure(retryAfter: retryAfter)
                 }
-                health.record(outcome, for: binding, reservation: reservation, at: now)
+                recordOutcome(outcome, for: binding, reservation: reservation, reservedUnder: reservedUnder,
+                              plannedUnder: plan.tableVersion, at: now)
                 attempts.append(Attempt(bindingID: binding.id, model: binding.model, outcome: outcome))
             }
         }
@@ -218,6 +235,42 @@ public actor ModelRouter {
     }
 
     // MARK: - Internals
+
+    /// Records an outcome only if it is evidence about the binding as the newest table lists it.
+    ///
+    /// A request planned under an older table can finish after a newer table dropped one of its bindings (and
+    /// perhaps a later table listed it again). Its outcome is then stale: recording it would bring back breaker
+    /// or quarantine evidence for a binding whose state was deliberately forgotten. So an outcome counts only if
+    /// the request was planned while the binding has been continuously listed in every table the router planned
+    /// against (`listedSince` is updated only in `plan()`, alongside the prune). Two exceptions:
+    /// `modelUnavailable` is always recorded, because retirement is a fact about the model; and a stale probe
+    /// still frees its probe slot, but only if it reserved that slot during the binding's current listing.
+    /// A probe reserved before the binding was dropped and listed again holds no slot in the fresh state, and
+    /// the slot there may belong to a newer probe. `reservedUnder` is `listedSince` when the reservation was
+    /// taken; versions only move forward, so equal values mean the same listing. Any entry that leaves for an
+    /// unlisted binding is pruned straight away. Tests: the two `testALateOutcome…` tests,
+    /// `testAStaleRetirementIsStillRecordedAfterARelist`, `testAStaleProbeReservedDuringTheCurrentListingStillFreesItsSlot`
+    /// and `testAStaleProbeDoesNotFreeTheProbeSlotOfABindingRelistedSinceItWasReserved`.
+    private func recordOutcome(
+        _ outcome: AttemptOutcome,
+        for binding: ModelBinding,
+        reservation: AttemptReservation,
+        reservedUnder: UInt64?,
+        plannedUnder planVersion: UInt64,
+        at now: Date
+    ) {
+        let isCurrent = listedSince[binding.id].map { planVersion >= $0 } ?? false
+        let sameListing = listedSince[binding.id] == reservedUnder
+        let effective: AttemptReservation = (reservation == .probe && sameListing) ? .probe : .normal
+        if isCurrent || outcome == .modelUnavailable {
+            health.record(outcome, for: binding, reservation: effective, at: now)
+        } else if effective == .probe {
+            health.record(.abandoned, for: binding, reservation: .probe, at: now)
+        }
+        if !isCurrent, let tracked = trackedBindingIDs, !tracked.contains(binding.id) {
+            health.retain(only: tracked)
+        }
+    }
 
     /// `nil` when the binding can take a request now.
     private static func skipReason(for availability: BindingAvailability) -> SkipReason? {

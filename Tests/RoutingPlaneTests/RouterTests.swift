@@ -299,6 +299,169 @@ final class ModelRouterTests: XCTestCase {
         XCTAssertEqual(after.candidates.map(\.id), ["a", "b"])
     }
 
+    /// Two requests planned under v1 are held on fallback c after b rejected both. Two confirmed rejections
+    /// would quarantine b. Meanwhile v2 drops b; `relistBeforeFinish` decides whether v3 lists it again before
+    /// or after the requests finish. Tier "other" carries live state (d cooling down) that must survive.
+    private func lateOutcomeScenario(relistBeforeFinish: Bool) async throws -> (chat: RoutePlan, other: RoutePlan) {
+        let signer = TestSigner()
+        let fetcher = StubFetcher()
+        let clock = ManualClock()
+        let other = ("other", [binding("d"), binding("e")])
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [binding("b"), binding("c")]), other),
+                                          verifier: try signer.verifier(), fetcher: fetcher, clock: ManualClock())
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"),
+                                 clock: clock)
+        let gate = Gate()
+        let upstream = ScriptedUpstream(["b": .rejected, "c": .gated(gate), "d": .transient(retryAfter: 300)])
+
+        async let first = router.execute("chat") { try await upstream.call($0) }
+        async let second = router.execute("chat") { try await upstream.call($0) }
+        await eventually { await gate.waiting == 2 }
+        _ = try await router.execute("other") { try await upstream.call($0) }  // d now cools down for 300 s
+
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 2, ("chat", [binding("c")]), other))))
+        _ = await router.refreshTable()
+        _ = try await router.plan(for: "chat")  // prunes b
+        if relistBeforeFinish {
+            await fetcher.enqueue(.envelope(try signer.sign(table(version: 3, ("chat", [binding("b"), binding("c")]), other))))
+            _ = await router.refreshTable()
+            _ = try await router.plan(for: "chat")  // b listed again, with fresh state
+        }
+
+        await gate.release()
+        _ = try await first
+        _ = try await second
+
+        if !relistBeforeFinish {
+            await fetcher.enqueue(.envelope(try signer.sign(table(version: 3, ("chat", [binding("b"), binding("c")]), other))))
+            _ = await router.refreshTable()
+        }
+        return (try await router.plan(for: "chat"), try await router.plan(for: "other"))
+    }
+
+    func testALateOutcomeCannotResurrectStateForABindingTheTableDropped() async throws {
+        let plans = try await lateOutcomeScenario(relistBeforeFinish: false)
+        XCTAssertEqual(plans.chat.candidates.map(\.id), ["b", "c"], "b comes back healthy")
+        guard case .coolingDown = plans.other.skipped.first?.reason else {
+            return XCTFail("live state for a listed binding must survive, got \(plans.other.skipped)")
+        }
+    }
+
+    func testALateOutcomeIsNotRecordedAgainstABindingRelistedAfterItWasPlanned() async throws {
+        let plans = try await lateOutcomeScenario(relistBeforeFinish: true)
+        XCTAssertEqual(plans.chat.candidates.map(\.id), ["b", "c"], "evidence from before the drop doesn't count after the relist")
+        guard case .coolingDown = plans.other.skipped.first?.reason else {
+            return XCTFail("live state for a listed binding must survive, got \(plans.other.skipped)")
+        }
+    }
+
+    /// Drops `id` from tier "chat" (v2) and lists it again (v3), planning after each so the router sees both.
+    private func dropAndRelist(_ id: String, keeping other: String, router: ModelRouter, fetcher: StubFetcher,
+                               signer: TestSigner) async throws {
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 2, ("chat", [binding(other)])))))
+        _ = await router.refreshTable()
+        _ = try await router.plan(for: "chat")
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 3, ("chat", [binding(id), binding(other)])))))
+        _ = await router.refreshTable()
+        _ = try await router.plan(for: "chat")
+    }
+
+    func testAStaleProbeDoesNotFreeTheProbeSlotOfABindingRelistedSinceItWasReserved() async throws {
+        let signer = TestSigner()
+        let fetcher = StubFetcher()
+        let clock = ManualClock()
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])),
+                                          verifier: try signer.verifier(), fetcher: fetcher, clock: ManualClock())
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"),
+                                 health: BindingHealthBook(random: SequenceRandom([0.5])), clock: clock)
+        let upstream = ScriptedUpstream(["a": .transient(retryAfter: nil)])
+        for _ in 0..<3 { _ = try await router.execute("chat") { try await upstream.call($0) } }
+        clock.advance(60)
+        let oldGate = Gate()
+        await upstream.set("a", .gated(oldGate))
+        async let oldProbe = router.execute("chat") { try await upstream.call($0) }  // probes a under v1
+        await eventually { await oldGate.waiting == 1 }
+
+        try await dropAndRelist("a", keeping: "b", router: router, fetcher: fetcher, signer: signer)
+        await upstream.set("a", .transient(retryAfter: nil))
+        for _ in 0..<3 { _ = try await router.execute("chat") { try await upstream.call($0) } }
+        clock.advance(60)
+        let newGate = Gate()
+        await upstream.set("a", .gated(newGate))
+        async let newProbe = router.execute("chat") { try await upstream.call($0) }  // probes a under v3
+        await eventually { await newGate.waiting == 1 }
+
+        await oldGate.release()
+        _ = try await oldProbe
+        let during = try await router.plan(for: "chat")
+        XCTAssertEqual(during.skipped.map(\.reason), [.probeInFlight], "the old probe must not free the new probe's slot")
+
+        await newGate.release()
+        let probed = try await newProbe
+        XCTAssertEqual(probed.binding.id, "a")
+        let after = try await router.plan(for: "chat")
+        XCTAssertEqual(after.candidates.map(\.id), ["a", "b"], "the current probe still closes the breaker")
+    }
+
+    func testAStaleProbeReservedDuringTheCurrentListingStillFreesItsSlot() async throws {
+        // R is planned under v1 but reaches "a" only after v3 listed it again and its fresh breaker cooled down,
+        // so R takes the current listing's probe. Its outcome is stale evidence, but the slot is still freed.
+        let signer = TestSigner()
+        let fetcher = StubFetcher()
+        let clock = ManualClock()
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [binding("x"), binding("a")])),
+                                          verifier: try signer.verifier(), fetcher: fetcher, clock: ManualClock())
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"),
+                                 health: BindingHealthBook(random: SequenceRandom([0.5])), clock: clock)
+        let gate = Gate()
+        let upstream = ScriptedUpstream(["x": .gatedThenTransient(gate)])
+        async let stale = router.execute("chat") { try await upstream.call($0) }  // planned under v1: [x, a]
+        await eventually { await gate.waiting == 1 }
+
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 2, ("chat", [binding("x"), binding("y")])))))
+        _ = await router.refreshTable()
+        _ = try await router.plan(for: "chat")
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 3, ("chat", [binding("a"), binding("y"), binding("x")])))))
+        _ = await router.refreshTable()
+        _ = try await router.plan(for: "chat")
+        await upstream.set("a", .transient(retryAfter: nil))
+        for _ in 0..<3 {
+            let served = try await router.execute("chat") { try await upstream.call($0) }
+            XCTAssertEqual(served.binding.id, "y")
+        }
+        clock.advance(60)  // a is half-open under v3
+
+        await upstream.set("a", .ok)
+        await gate.release()
+        let probed = try await stale
+        XCTAssertEqual(probed.attempts.map(\.bindingID), ["x", "a"], "x failed, then R probed a")
+        let plan = try await router.plan(for: "chat")
+        XCTAssertFalse(plan.skipped.map(\.reason).contains(.probeInFlight), "the stale probe freed the slot it held")
+        let next = try await router.execute("chat") { try await upstream.call($0) }
+        XCTAssertEqual(next.binding.id, "a", "a can be probed again")
+    }
+
+    func testAStaleRetirementIsStillRecordedAfterARelist() async throws {
+        let signer = TestSigner()
+        let fetcher = StubFetcher()
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [binding("c"), binding("d")])),
+                                          verifier: try signer.verifier(), fetcher: fetcher, clock: ManualClock())
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"),
+                                 clock: ManualClock())
+        let gate = Gate()
+        let upstream = ScriptedUpstream(["c": .gatedThenRetired(gate)])
+        async let late = router.execute("chat") { try await upstream.call($0) }  // planned under v1
+        await eventually { await gate.waiting == 1 }
+
+        try await dropAndRelist("c", keeping: "d", router: router, fetcher: fetcher, signer: signer)
+        await gate.release()
+        let served = try await late
+        XCTAssertEqual(served.binding.id, "d")
+        let plan = try await router.plan(for: "chat")
+        XCTAssertEqual(plan.candidates.map(\.id), ["d"])
+        XCTAssertEqual(plan.skipped.map(\.reason), [.modelRetired], "retirement is a fact about the model, so a stale 404 still counts")
+    }
+
     func testSessionPinsEvictTheLeastRecentlyUsedSession() {
         var pins = SessionPins(capacity: 2)
         pins.set("x", for: "A")

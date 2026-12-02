@@ -5,7 +5,7 @@
 [![CI](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions/workflows/ci.yml)
 ![Swift 6](https://img.shields.io/badge/Swift-6-orange) ![iOS 17+ · macOS 14+](https://img.shields.io/badge/platforms-iOS%2017%2B%20%C2%B7%20macOS%2014%2B-blue)
 
-**Demo app:** [model-routing-control-plane-demo-app](https://github.com/rajatslakhina/model-routing-control-plane-demo-app). A separate iOS app that depends on this package from GitHub and replays the 30 Nov retirements on three screens (with screenshots).
+**Demo app:** [model-routing-control-plane-demo-app](https://github.com/rajatslakhina/model-routing-control-plane-demo-app). A separate iOS app that depends on this package from GitHub and replays the 30 Nov retirements, and shows signed-table updates and session pinning, on three screens (with screenshots).
 
 ## Why this matters
 
@@ -76,7 +76,7 @@ The retired model costs one call per process; the removed parameter costs two (p
 
 **Session pinning, for prompt-cache affinity.** After a successful call the session is pinned to the binding that served it. A new table that promotes a different primary applies to new conversations; an ongoing one keeps its model, so it keeps its cached prefix. A transient failure serves that one request from a fallback but keeps the pin. The pin moves only when its binding leaves the table, drops out of the install's rollout (so a rollback to 0% still moves everyone), or fails permanently. Pins sit in a bounded LRU (512 sessions by default).
 
-**Concurrency.** Both the store and the router are actors. `execute` suspends once per attempt, and other calls run during that suspension. So the router doesn't trust anything it read before the `await`: it re-reserves each binding with `beginAttempt` immediately before using it. That is also how the half-open probe stays single: a second concurrent call sees `probeInFlight` and falls through to the next candidate (`testOnlyOneConcurrentCallProbesAHalfOpenBinding`). Breaker state is pruned only when the table version moves forward, so a `plan()` that resumes holding an older snapshot can't wipe state for bindings in the newer one. Refreshes are single-flight: eight concurrent `refresh()` calls make one network request (`testConcurrentRefreshesShareOneNetworkRequest`).
+**Concurrency.** Both the store and the router are actors. `execute` suspends once per attempt, and other calls run during that suspension. So the router doesn't trust anything it read before the `await`: it re-reserves each binding with `beginAttempt` immediately before using it. That is also how the half-open probe stays single: a second concurrent call sees `probeInFlight` and falls through to the next candidate (`testOnlyOneConcurrentCallProbesAHalfOpenBinding`). Breaker state is pruned to the newest table's bindings when the table version moves forward; a `plan()` that resumes holding an older snapshot never prunes, so it can't wipe state for bindings in the newer one. An outcome from a request planned before the router last saw a binding enter its table (the router planned against a table that dropped it, and perhaps one that listed it again, while the request was in flight) isn't recorded as evidence. The router learns of tables only when it plans, so a drop and relist it never planned against counts as continuous listing; nothing was pruned in that case, so there is nothing to resurrect. Such outcomes are dropped whether they land while the binding is absent or after it is listed again (`testALateOutcomeCannotResurrectStateForABindingTheTableDropped`, `testALateOutcomeIsNotRecordedAgainstABindingRelistedAfterItWasPlanned`). A model retirement is always recorded (`testAStaleRetirementIsStillRecordedAfterARelist`). A stale probe frees its slot only if it reserved that slot during the binding's current listing (`testAStaleProbeReservedDuringTheCurrentListingStillFreesItsSlot`), so it can't free a newer probe's slot (`testAStaleProbeDoesNotFreeTheProbeSlotOfABindingRelistedSinceItWasReserved`). Refreshes are single-flight: eight concurrent `refresh()` calls make one network request (`testConcurrentRefreshesShareOneNetworkRequest`).
 
 **Bounded by construction.** Tables are size-limited. Breaker state is pruned to the current table's bindings whenever the table version moves forward. Pins are LRU-bounded. The retired-model set has a backstop cap. Arithmetic that could trap is clamped: failure counters saturate, backoff exponents are capped, jitter and `Retry-After` reject non-finite values, and cohort buckets come from `UInt64 % 100`.
 
@@ -98,13 +98,13 @@ These are assumptions to argue with, not measurements. Take 10 M daily installs,
 | Replay of a signed table older than the one this install holds | Rejected (`versionNotNewer`) |
 | Future table schema | Rejected (`unsupportedSchema`, read from the payload before the full decode); current table kept |
 | Tampered disk cache | Re-verified on load and ignored |
-| Device clock changed | Breakers and `Retry-After` holds are timed with `MonotonicClock` (`ContinuousClock`), which the wall clock can't move, so they're unaffected. The table store uses the wall clock: a jump back past the last confirmation marks the table stale, so it revalidates, even during failure backoff; a smaller jump can postpone revalidation by at most one refresh interval |
+| Device clock changed | Breakers and `Retry-After` holds are timed with `MonotonicClock` (`ContinuousClock`), which the wall clock can't move, so they're unaffected. The table store uses the wall clock: a jump back past the last confirmation marks the table stale, so it revalidates (failure backoff can delay that by at most 300 s); a smaller jump can postpone revalidation by at most one refresh interval |
 | Cold start with no network | Baked-in table |
 
 ## Usage
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/model-routing-control-plane-kit.git", from: "2.1.0")
+.package(url: "https://github.com/rajatslakhina/model-routing-control-plane-kit.git", from: "2.1.1")
 ```
 
 ```swift
@@ -142,7 +142,7 @@ Your networking layer throws `UpstreamError(statusCode:errorType:message:retryAf
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test` (81 XCTest tests) on macOS, plus `xcodebuild` for the iOS Simulator. CI runs the same commands on every push to `main` and on every pull request: see the [Actions tab](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions).
+- `swift build -Xswiftc -warnings-as-errors` and `swift test` (86 XCTest tests) on macOS, plus `xcodebuild` for the iOS Simulator. CI runs the same commands on every push to `main` and on every pull request: see the [Actions tab](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions).
 - **Negative controls.** The properties this README leans on (stable cohort hashing, tamper rejection, sticky retirement) are checked by functions in `PropertyChecks.swift`. `NegativeControlTests` runs each check against a deliberately broken implementation: the per-process `Hasher`, a verifier that skips the signature, and a health tracker that treats 404 as transient. Each check must report violations, so none of them can pass vacuously.
 
 ## License

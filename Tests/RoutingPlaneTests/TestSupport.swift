@@ -114,6 +114,7 @@ actor ScriptedUpstream {
         case unauthorized
         case gated(Gate)
         case gatedThenTransient(Gate)
+        case gatedThenRetired(Gate)
     }
 
     private var behaviors: [String: Behavior]
@@ -142,6 +143,9 @@ actor ScriptedUpstream {
         case .gatedThenTransient(let gate):
             await gate.wait()
             throw UpstreamError(statusCode: 503, errorType: "api_error")
+        case .gatedThenRetired(let gate):
+            await gate.wait()
+            throw UpstreamError(statusCode: 404, errorType: "not_found_error")
         }
     }
 }
