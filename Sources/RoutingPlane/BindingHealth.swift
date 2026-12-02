@@ -87,8 +87,8 @@ public protocol HealthTracking: Sendable {
 /// - After the cool-down exactly one request probes. Only the probe's own outcome clears the probe slot or
 ///   reopens the breaker for longer. A late result from an attempt that started before the breaker opened
 ///   never frees the probe slot and never raises the backoff ceiling. A `Retry-After` it carries is still
-///   honoured, and a later probe failure never shortens that window. (A late success still closes the
-///   breaker, because it is evidence.)
+///   honoured, and a later probe failure never shortens that window. A late success closes the breaker,
+///   because it is evidence, but the outstanding probe keeps its slot until its own outcome is recorded.
 /// - `modelUnavailable` retires the *model*, so every binding using it is skipped.
 /// - A plain rejection changes nothing. A rejection that a later candidate then served is evidence against
 ///   the binding; `quarantineThreshold` of them, with no success in between, quarantine it.
@@ -150,7 +150,11 @@ public struct BindingHealthBook: HealthTracking {
         if isProbe { entry.probeInFlight = false }
         switch outcome {
         case .success:
+            // A success closes the breaker. If it is a late ordinary result while a probe is still out, that probe
+            // keeps its slot: otherwise it could return in a later cycle and clear the next probe's slot.
+            let outstandingProbe = entry.probeInFlight
             entry = Entry()
+            entry.probeInFlight = outstandingProbe
         case .transientFailure(let retryAfter):
             entry.consecutiveFailures = min(entry.consecutiveFailures + 1, 1_000)
             if isProbe || (entry.openUntil == nil && entry.consecutiveFailures >= configuration.failureThreshold) {

@@ -190,6 +190,28 @@ final class BindingHealthBookTests: XCTestCase {
         XCTAssertEqual(health.availability(of: a, at: probeEnd), .coolingDown(until: late.addingTimeInterval(60)))
     }
 
+    func testALateSuccessClosesTheBreakerButTheOutstandingProbeKeepsItsSlotAcrossCycles() {
+        var health = book([0.5])
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
+        let t1 = start.addingTimeInterval(10)
+        XCTAssertEqual(health.beginAttempt(on: a, at: t1), .probe)  // P1, a long streaming call
+
+        // A late ordinary success closes the breaker...
+        health.record(.success, for: a, reservation: .normal, at: t1)
+        XCTAssertEqual(health.availability(of: a, at: t1), .available)
+        // ...then a new burst reopens it, and the cool-down passes while P1 is still out.
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: t1) }
+        let t2 = t1.addingTimeInterval(10)
+        XCTAssertEqual(health.availability(of: a, at: t2), .probeInFlight, "P1 is still the outstanding probe")
+        XCTAssertNil(health.beginAttempt(on: a, at: t2))
+
+        // P1 finally fails: only now may the next probe start.
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .probe, at: t2)
+        let t3 = t2.addingTimeInterval(10)
+        XCTAssertEqual(health.beginAttempt(on: a, at: t3), .probe)
+        XCTAssertNil(health.beginAttempt(on: a, at: t3), "still exactly one probe at a time")
+    }
+
     func testLateFailuresDoNotLengthenTheNextCooldown() {
         var health = book([1.0])
         for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
