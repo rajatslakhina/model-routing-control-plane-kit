@@ -98,7 +98,7 @@ These are assumptions to argue with, not measurements. Take 10 M daily installs,
 | Replay of a signed table older than the one this install holds | Rejected (`versionNotNewer`) |
 | Future table schema | Rejected (`unsupportedSchema`, read from the payload before the full decode); current table kept |
 | Tampered disk cache | Re-verified on load and ignored |
-| Device clock changed | Breakers and `Retry-After` holds are timed with `MonotonicClock` (`ContinuousClock`), which the wall clock can't move, so they're unaffected. The table store uses the wall clock: a backwards jump marks the table stale, so it revalidates, even during failure backoff |
+| Device clock changed | Breakers and `Retry-After` holds are timed with `MonotonicClock` (`ContinuousClock`), which the wall clock can't move, so they're unaffected. The table store uses the wall clock: a jump back past the last confirmation marks the table stale, so it revalidates, even during failure backoff; a smaller jump can postpone revalidation by at most one refresh interval |
 | Cold start with no network | Baked-in table |
 
 ## Usage
