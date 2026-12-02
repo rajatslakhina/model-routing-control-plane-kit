@@ -95,7 +95,7 @@ public final class RoutingPlaneDemoModel {
                 hardcodedServed += 1
                 hardcodedLines.append(line(.success, feature, "\(Self.describe(binding)) → 200"))
             } catch {
-                hardcodedLines.append(line(.failure, feature, "\(Self.describe(binding)) → \(Self.describe(error))"))
+                hardcodedLines.append(line(.failure, feature, "\(Self.describe(binding)) → \(Self.statusCode(of: error))"))
             }
         }
 
@@ -120,8 +120,8 @@ public final class RoutingPlaneDemoModel {
                     tierServed += 1
                     servedBy.insert(result.binding.model)
                     fellBack = fellBack || result.attempts.count > 1 || !result.plan.skipped.isEmpty
-                    let skipped = result.plan.skipped.map { "skip \($0.binding.id) (\(Self.describe($0.reason)))" }
-                    let tried = result.attempts.map { "\($0.bindingID) \(Self.describe($0.outcome))" }
+                    let skipped = result.plan.skipped.map { "skip \($0.binding.id) (\(Self.shortDescribe($0.reason)))" }
+                    let tried = result.attempts.map { "\($0.bindingID) \(Self.shortDescribe($0.outcome))" }
                     trails.append("#\(round) " + (skipped + tried).joined(separator: " → "))
                 } catch {
                     trails.append("#\(round) \(Self.describe(error))")
@@ -283,6 +283,23 @@ public final class RoutingPlaneDemoModel {
         }
     }
 
+    /// Compact forms for the replay trail, so the whole outcome fits on one phone screen.
+    static func shortDescribe(_ outcome: AttemptOutcome) -> String {
+        switch outcome {
+        case .success: return "200"
+        case .modelUnavailable: return "404"
+        case .rejected: return "400"
+        default: return describe(outcome)
+        }
+    }
+
+    static func shortDescribe(_ reason: SkipReason) -> String {
+        switch reason {
+        case .modelRetired: return "retired"
+        default: return describe(reason)
+        }
+    }
+
     static func describe(_ reason: SkipReason) -> String {
         switch reason {
         case .appVersionBelowMinimum(let minimum): return "needs app \(minimum)"
@@ -302,6 +319,10 @@ public final class RoutingPlaneDemoModel {
         case .rejected(.versionNotNewer(let offered, let current)): return "rejected: v\(offered) is not newer than v\(current)"
         case .failed(let message): return "failed: \(message)"
         }
+    }
+
+    static func statusCode(of error: any Error) -> String {
+        (error as? UpstreamError).map { String($0.statusCode) } ?? describe(error)
     }
 
     static func describe(_ error: any Error) -> String {

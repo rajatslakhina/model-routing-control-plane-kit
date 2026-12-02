@@ -51,22 +51,27 @@ private struct ReplayScreen: View {
         NavigationStack {
             List {
                 Section {
-                    Text("Anthropic retired Claude Sonnet 4.5 and Opus 4.8 fast mode on 30 Nov. Same October build, simulated API.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if !model.replaySummary.isEmpty {
-                        Text(model.replaySummary)
-                            .font(.subheadline.weight(.semibold))
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Anthropic retired Claude Sonnet 4.5 and Opus 4.8 fast mode on 30 Nov. Same October build, simulated API.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        if !model.replaySummary.isEmpty {
+                            Text(model.replaySummary)
+                                .font(.subheadline.weight(.semibold))
+                        }
                     }
                 }
                 Section("Model IDs compiled into the app") {
-                    LinesView(lines: model.hardcodedLines, placeholder: "Running…")
+                    LinesView(lines: model.hardcodedLines, placeholder: "Running…", detailFont: .caption2.monospaced())
                 }
                 Section("Same app, routing through the control plane") {
-                    LinesView(lines: model.routedLines, placeholder: "Running…")
+                    LinesView(lines: model.routedLines, placeholder: "Running…", detailFont: .caption2.monospaced())
                 }
             }
             .navigationTitle("30 Nov replay")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar { RunButton(isRunning: model.isRunning(.replay)) { model.start(.replay) } }
             .onAppear { model.start(.replay, onlyIfEmpty: true) }
         }
@@ -115,6 +120,7 @@ private struct RunButton: ToolbarContent {
 private struct LinesView: View {
     let lines: [DemoLine]
     let placeholder: String
+    var detailFont: Font = .caption.monospaced()
 
     var body: some View {
         if lines.isEmpty {
@@ -128,7 +134,7 @@ private struct LinesView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(line.title).font(.subheadline.weight(.semibold))
                         Text(line.detail)
-                            .font(.caption.monospaced())
+                            .font(detailFont)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
