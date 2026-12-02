@@ -111,7 +111,7 @@ public actor RoutingTableStore {
         await loadPersistedIfNeeded()
         let now = clock.now()
         let stale = isStale(at: now)
-        if stale, refreshTask == nil, nextAutomaticRefreshAt.map({ now >= $0 }) ?? true {
+        if stale, refreshTask == nil, isAutomaticRefreshAllowed(at: now) {
             startRefresh()
         }
         return TableSnapshot(table: table, source: source, isStale: stale)
@@ -130,6 +130,13 @@ public actor RoutingTableStore {
     }
 
     // MARK: - Internals
+
+    /// Outside failure backoff, or the backoff deadline is further ahead than any backoff can be,
+    /// which means the clock jumped backwards: don't let that hold revalidation back.
+    private func isAutomaticRefreshAllowed(at now: Date) -> Bool {
+        guard let next = nextAutomaticRefreshAt else { return true }
+        return now >= next || next.timeIntervalSince(now) > Self.retryDelay(afterFailures: .max)
+    }
 
     private func isStale(at now: Date) -> Bool {
         guard let confirmed = lastConfirmedAt else { return true }

@@ -151,6 +151,19 @@ final class RoutingTableStoreTests: XCTestCase {
         await eventually { await fetcher.calls == 2 }
     }
 
+    func testClockJumpingBackwardsDuringBackoffDoesNotHoldRevalidationBack() async throws {
+        let clock = ManualClock()
+        let fetcher = StubFetcher([.failure])
+        let store = try RoutingTableStore(bakedIn: bakedIn, verifier: try TestSigner().verifier(), fetcher: fetcher, clock: clock)
+        let first = await store.refresh()
+        guard case .failed = first else { return XCTFail("expected a transport failure, got \(first)") }
+
+        clock.advance(-3_600)  // the backoff deadline is now an hour ahead, far beyond the 300 s maximum
+        let snapshot = await store.snapshot()
+        XCTAssertTrue(snapshot.isStale)
+        await eventually { await fetcher.calls == 2 }
+    }
+
     func testRetryDelayGrowsAndIsCapped() {
         XCTAssertEqual(RoutingTableStore.retryDelay(afterFailures: 0), 5)
         XCTAssertEqual(RoutingTableStore.retryDelay(afterFailures: 1), 5)

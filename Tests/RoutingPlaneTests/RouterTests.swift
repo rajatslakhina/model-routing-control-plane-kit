@@ -242,6 +242,29 @@ final class ModelRouterTests: XCTestCase {
         XCTAssertEqual(removed.binding, y)
     }
 
+    func testRouterPrunesBreakerStateWhenANewTableDropsABinding() async throws {
+        let signer = TestSigner()
+        let b = binding("b")
+        let c = binding("c")
+        let fetcher = StubFetcher()
+        let store = try RoutingTableStore(bakedIn: table(version: 1, ("chat", [b, c])), verifier: try signer.verifier(),
+                                          fetcher: fetcher, clock: ManualClock())
+        let router = ModelRouter(store: store, context: ClientContext(appVersion: try appVersion("1"), installID: "i"))
+        let upstream = ScriptedUpstream(["b": .rejected])
+        for _ in 0..<2 { _ = try await router.execute("chat") { try await upstream.call($0) } }
+        let quarantined = try await router.plan(for: "chat")
+        XCTAssertEqual(quarantined.skipped.map(\.reason), [.quarantined])
+
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 2, ("chat", [c])))))
+        _ = await router.refreshTable()
+        _ = try await router.plan(for: "chat")  // the router prunes state for bindings v2 doesn't list
+
+        await fetcher.enqueue(.envelope(try signer.sign(table(version: 3, ("chat", [b, c])))))
+        _ = await router.refreshTable()
+        let relisted = try await router.plan(for: "chat")
+        XCTAssertEqual(relisted.candidates.map(\.id), ["b", "c"], "b's quarantine was forgotten when v2 dropped it")
+    }
+
     func testSessionPinsEvictTheLeastRecentlyUsedSession() {
         var pins = SessionPins(capacity: 2)
         pins.set("x", for: "A")

@@ -98,13 +98,13 @@ These are assumptions to argue with, not measurements. Take 10 M daily installs,
 | Replay of a signed table older than the one this install holds | Rejected (`versionNotNewer`) |
 | Future table schema | Rejected (`unsupportedSchema`, read from the payload before the full decode); current table kept |
 | Tampered disk cache | Re-verified on load and ignored |
-| Clock jumps backwards | Table treated as stale, so it revalidates |
+| Clock jumps backwards | Table treated as stale, so it revalidates, even during failure backoff |
 | Cold start with no network | Baked-in table |
 
 ## Usage
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/model-routing-control-plane-kit.git", from: "2.0.4")
+.package(url: "https://github.com/rajatslakhina/model-routing-control-plane-kit.git", from: "2.0.5")
 ```
 
 ```swift
@@ -141,7 +141,7 @@ Your networking layer throws `UpstreamError(statusCode:errorType:message:retryAf
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test` (71 XCTest tests) on macOS, plus `xcodebuild` for the iOS Simulator. CI runs the same commands on every push to `main` and on every pull request: see the [Actions tab](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions).
+- `swift build -Xswiftc -warnings-as-errors` and `swift test` (73 XCTest tests) on macOS, plus `xcodebuild` for the iOS Simulator. CI runs the same commands on every push to `main` and on every pull request: see the [Actions tab](https://github.com/rajatslakhina/model-routing-control-plane-kit/actions).
 - **Negative controls.** The properties this README leans on (stable cohort hashing, tamper rejection, sticky retirement) are checked by functions in `PropertyChecks.swift`. `NegativeControlTests` runs each check against a deliberately broken implementation: the per-process `Hasher`, a verifier that skips the signature, and a health tracker that treats 404 as transient. Each check must report violations, so none of them can pass vacuously.
 
 ## License
