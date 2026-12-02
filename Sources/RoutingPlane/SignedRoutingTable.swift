@@ -58,6 +58,14 @@ public struct Ed25519TableVerifier: RoutingTableVerifying {
         guard key.isValidSignature(envelope.signature, for: envelope.payload) else {
             throw .badSignature
         }
+        // Read the schema first, so a future schema with a different shape reports `unsupportedSchema`
+        // rather than a decoding failure.
+        guard let header = try? JSONDecoder().decode(SchemaHeader.self, from: envelope.payload) else {
+            throw .malformedPayload
+        }
+        guard header.schema == RoutingTable.supportedSchema else {
+            throw .invalidTable(.unsupportedSchema(header.schema))
+        }
         let table: RoutingTable
         do {
             table = try JSONDecoder().decode(RoutingTable.self, from: envelope.payload)
@@ -73,6 +81,10 @@ public struct Ed25519TableVerifier: RoutingTableVerifying {
         }
         return table
     }
+}
+
+private struct SchemaHeader: Decodable {
+    let schema: Int
 }
 
 /// Server-side helper (also used by tests and the demo's simulated routing service).

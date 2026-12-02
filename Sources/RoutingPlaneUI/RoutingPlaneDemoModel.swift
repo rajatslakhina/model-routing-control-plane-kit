@@ -31,6 +31,28 @@ public final class RoutingPlaneDemoModel {
 
     public func isRunning(_ screen: Screen) -> Bool { runningScreens.contains(screen) }
 
+    /// Starts a screen's scenario in a task the model owns, so a SwiftUI `.task` being cancelled by a tab
+    /// switch can't cut a run short. `onlyIfEmpty` skips screens that already have results.
+    public func start(_ screen: Screen, onlyIfEmpty: Bool = false) {
+        guard !runningScreens.contains(screen) else { return }
+        if onlyIfEmpty, !lines(for: screen).isEmpty { return }
+        Task {
+            switch screen {
+            case .replay: await runReplay()
+            case .table: await runTableScenario()
+            case .pinning: await runPinningScenario()
+            }
+        }
+    }
+
+    private func lines(for screen: Screen) -> [DemoLine] {
+        switch screen {
+        case .replay: return routedLines
+        case .table: return tableLines
+        case .pinning: return pinningLines
+        }
+    }
+
     private let bakedIn: RoutingTable
     private let context: ClientContext
     private var nextLineID = 0
@@ -127,6 +149,9 @@ public final class RoutingPlaneDemoModel {
             return
         }
         await appendPlans(router: router, heading: "Cold start")
+        // Planning on a never-confirmed table starts a background refresh. Settle it before publishing v2,
+        // so the next refresh is a fresh request rather than a join of that one.
+        _ = await router.refreshTable()
 
         do {
             try await service.publish(DemoServerTables.v2)

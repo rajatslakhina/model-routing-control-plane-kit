@@ -53,7 +53,8 @@ public enum RoutingError: Error, Equatable, Sendable {
 ///
 /// Concurrency: the router is an actor, and each call awaits `operation` once per attempt. Other calls
 /// run during that suspension, so nothing read before the `await` is trusted after it: the binding is
-/// re-reserved with ``HealthTracking/beginAttempt(on:at:)`` immediately before each attempt.
+/// re-reserved with ``HealthTracking/beginAttempt(on:at:)`` immediately before each attempt, and the reservation
+/// it returns is handed back with the outcome, so a stale attempt can never be mistaken for the half-open probe.
 ///
 /// Session pinning (prompt-cache affinity): after a successful call the session is pinned to the binding
 /// that served it. Later calls try the pinned binding first even if a newer table puts a different model
@@ -92,7 +93,9 @@ public actor ModelRouter {
     public func plan(for tier: CapabilityTier, session: SessionID? = nil) async throws(RoutingError) -> RoutePlan {
         let snapshot = await store.snapshot()
         let table = snapshot.table
-        if healthTableVersion != table.version {
+        // Prune only when moving forward: a plan() that resumes with an older snapshot after a newer one
+        // must not wipe state for bindings that exist only in the newer table.
+        if healthTableVersion.map({ table.version > $0 }) ?? true {
             health.retain(only: table.bindingIDs)
             healthTableVersion = table.version
         }
@@ -159,13 +162,13 @@ public actor ModelRouter {
         for binding in plan.candidates {
             try Task.checkCancellation()
             // Earlier attempts suspended; another call may have tripped or probed this binding since planning.
-            guard health.beginAttempt(on: binding, at: clock.now()) else { continue }
+            guard let reservation = health.beginAttempt(on: binding, at: clock.now()) else { continue }
             do {
                 let value = try await operation(binding)
                 let now = clock.now()
-                health.record(.success, for: binding, at: now)
+                health.record(.success, for: binding, reservation: reservation, at: now)
                 for rejecting in rejectedBy {
-                    health.record(.rejectionConfirmedByFallback, for: rejecting, at: now)
+                    health.record(.rejectionConfirmedByFallback, for: rejecting, reservation: .normal, at: now)
                 }
                 attempts.append(Attempt(bindingID: binding.id, model: binding.model, outcome: .success))
                 if let session { pinAfterSuccess(session: session, servedBy: binding, plan: plan) }
@@ -175,7 +178,7 @@ public actor ModelRouter {
                 let outcome: AttemptOutcome
                 switch classifier.classify(error) {
                 case .cancelled, .fatal:
-                    health.record(.abandoned, for: binding, at: now)
+                    health.record(.abandoned, for: binding, reservation: reservation, at: now)
                     throw error
                 case .modelUnavailable:
                     outcome = .modelUnavailable
@@ -185,7 +188,7 @@ public actor ModelRouter {
                 case .transient(let retryAfter):
                     outcome = .transientFailure(retryAfter: retryAfter)
                 }
-                health.record(outcome, for: binding, at: now)
+                health.record(outcome, for: binding, reservation: reservation, at: now)
                 attempts.append(Attempt(bindingID: binding.id, model: binding.model, outcome: outcome))
             }
         }

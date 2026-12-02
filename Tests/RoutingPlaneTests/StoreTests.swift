@@ -116,7 +116,20 @@ final class RoutingTableStoreTests: XCTestCase {
         let whileFresh = await fetcher.calls
         XCTAssertEqual(whileFresh, afterConfirm, "a fresh table must not trigger fetches")
 
-        clock.advance(600)  // exactly the refresh interval: now stale
+        // Hold the background fetch so it is still in flight while more stale snapshots arrive.
+        let gate = Gate()
+        let gatedFetcher = StubFetcher(gate: gate)
+        let gatedStore = try RoutingTableStore(bakedIn: bakedIn, verifier: try TestSigner().verifier(), fetcher: gatedFetcher, clock: clock)
+        for _ in 0..<5 {
+            let snapshot = await gatedStore.snapshot()
+            XCTAssertTrue(snapshot.isStale)
+        }
+        await eventually { await gate.waiting == 1 }
+        let gatedCalls = await gatedFetcher.calls
+        XCTAssertEqual(gatedCalls, 1, "five stale snapshots share one background refresh")
+        await gate.release()
+
+        clock.advance(600)  // exactly the refresh interval: the first store's table is now stale
         let snapshot = await store.snapshot()
         XCTAssertTrue(snapshot.isStale)
         await eventually { await fetcher.calls == afterConfirm + 1 }

@@ -72,17 +72,20 @@ final class ModelRouterTests: XCTestCase {
     }
 
     func testCancellationIsRethrownWithoutTryingOthersOrBlamingTheBinding() async throws {
+        // More cancellations than the breaker's failure threshold: if any were counted as failures, "a" would open.
         let router = try makeRouter(bakedIn: table(version: 1, ("chat", [binding("a"), binding("b")])))
         let tried = ScriptedUpstream()
-        do {
-            _ = try await router.execute("chat") { (candidate: ModelBinding) -> String in
-                _ = try await tried.call(candidate)
-                throw CancellationError()
-            }
-            XCTFail("expected cancellation")
-        } catch is CancellationError {}
+        for _ in 0..<5 {
+            do {
+                _ = try await router.execute("chat") { (candidate: ModelBinding) -> String in
+                    _ = try await tried.call(candidate)
+                    throw CancellationError()
+                }
+                XCTFail("expected cancellation")
+            } catch is CancellationError {}
+        }
         let calls = await tried.calls
-        XCTAssertEqual(calls, ["a"])
+        XCTAssertEqual(calls, ["a", "a", "a", "a", "a"], "cancellation never falls through to the next candidate")
         let plan = try await router.plan(for: "chat")
         XCTAssertEqual(plan.candidates.map(\.id), ["a", "b"])
     }

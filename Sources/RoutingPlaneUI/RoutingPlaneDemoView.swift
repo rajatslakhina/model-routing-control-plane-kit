@@ -25,7 +25,8 @@ public struct RoutingPlaneDemoView: View {
                 caption: "The app trusts only tables signed by the routing service's key, and only moves to a higher version.",
                 lines: model.tableLines,
                 isRunning: model.isRunning(.table),
-                run: { await model.runTableScenario() }
+                run: { model.start(.table) },
+                startIfNeeded: { model.start(.table, onlyIfEmpty: true) }
             )
             .tabItem { Label("Signed table", systemImage: "checkmark.seal") }
             .tag(RoutingPlaneDemoModel.Screen.table)
@@ -34,7 +35,8 @@ public struct RoutingPlaneDemoView: View {
                 caption: "A conversation stays on its model when the primary changes, so its prompt cache survives. It moves only when its model leaves the table.",
                 lines: model.pinningLines,
                 isRunning: model.isRunning(.pinning),
-                run: { await model.runPinningScenario() }
+                run: { model.start(.pinning) },
+                startIfNeeded: { model.start(.pinning, onlyIfEmpty: true) }
             )
             .tabItem { Label("Pinning", systemImage: "pin") }
             .tag(RoutingPlaneDemoModel.Screen.pinning)
@@ -49,7 +51,7 @@ private struct ReplayScreen: View {
         NavigationStack {
             List {
                 Section {
-                    Text("On 30 Nov Anthropic retired Claude Sonnet 4.5 on the API and removed fast mode from Opus 4.8. This replays both against an app that shipped before then. The model API is simulated.")
+                    Text("Anthropic retired Claude Sonnet 4.5 and Opus 4.8 fast mode on 30 Nov. Same October build, simulated API.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     if !model.replaySummary.isEmpty {
@@ -57,16 +59,16 @@ private struct ReplayScreen: View {
                             .font(.subheadline.weight(.semibold))
                     }
                 }
-                Section("Same app, routing through the control plane") {
-                    LinesView(lines: model.routedLines, placeholder: "Running…")
-                }
                 Section("Model IDs compiled into the app") {
                     LinesView(lines: model.hardcodedLines, placeholder: "Running…")
                 }
+                Section("Same app, routing through the control plane") {
+                    LinesView(lines: model.routedLines, placeholder: "Running…")
+                }
             }
             .navigationTitle("30 Nov replay")
-            .toolbar { RunButton(isRunning: model.isRunning(.replay)) { await model.runReplay() } }
-            .task { if model.routedLines.isEmpty { await model.runReplay() } }
+            .toolbar { RunButton(isRunning: model.isRunning(.replay)) { model.start(.replay) } }
+            .onAppear { model.start(.replay, onlyIfEmpty: true) }
         }
     }
 }
@@ -76,7 +78,8 @@ private struct LogScreen: View {
     let caption: String
     let lines: [DemoLine]
     let isRunning: Bool
-    let run: @MainActor () async -> Void
+    let run: @MainActor () -> Void
+    let startIfNeeded: @MainActor () -> Void
 
     var body: some View {
         NavigationStack {
@@ -92,18 +95,18 @@ private struct LogScreen: View {
             }
             .navigationTitle(title)
             .toolbar { RunButton(isRunning: isRunning, action: run) }
-            .task { if lines.isEmpty { await run() } }
+            .onAppear { startIfNeeded() }
         }
     }
 }
 
 private struct RunButton: ToolbarContent {
     let isRunning: Bool
-    let action: @MainActor () async -> Void
+    let action: @MainActor () -> Void
 
     var body: some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
-            Button("Run again") { Task { await action() } }
+            Button("Run again") { action() }
                 .disabled(isRunning)
         }
     }

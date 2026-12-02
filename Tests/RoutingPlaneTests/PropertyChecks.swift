@@ -5,8 +5,7 @@ import Foundation
 /// property holds). `NegativeControlTests` feeds each one a deliberately broken implementation and
 /// asserts it reports violations, so these checks cannot pass vacuously.
 enum PropertyChecks {
-    /// Published FNV-1a 64 test vectors (from the FNV reference test suite), plus cohort buckets
-    /// computed independently in Python.
+    /// Published FNV-1a 64 test vectors (from the FNV reference test suite).
     static let fnvVectors: [(String, UInt64)] = [
         ("", 0xcbf2_9ce4_8422_2325),
         ("a", 0xaf63_dc4c_8601_ec8c),

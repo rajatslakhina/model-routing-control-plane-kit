@@ -17,6 +17,15 @@ public enum BindingAvailability: Sendable, Equatable {
     public var isPermanent: Bool { self == .quarantined || self == .modelRetired }
 }
 
+/// What ``HealthTracking/beginAttempt(on:at:)`` granted. The router hands it back with the outcome, so the
+/// tracker can tell the half-open probe apart from an ordinary attempt that started before the breaker opened.
+public enum AttemptReservation: Sendable, Equatable {
+    /// An ordinary attempt on a closed breaker.
+    case normal
+    /// The single attempt allowed after a cool-down. Only its outcome closes or reopens the breaker.
+    case probe
+}
+
 /// What happened when the router used a binding.
 public enum AttemptOutcome: Sendable, Equatable {
     case success
@@ -59,10 +68,12 @@ public struct BreakerConfiguration: Sendable, Equatable {
 /// can be swapped in (and so tests can check the router against a deliberately broken one).
 public protocol HealthTracking: Sendable {
     func availability(of binding: ModelBinding, at now: Date) -> BindingAvailability
-    /// Reserves the binding for one attempt. Returns `false` if it may not be used now.
-    /// When it returns `true` for a probe, it marks the probe in flight.
-    mutating func beginAttempt(on binding: ModelBinding, at now: Date) -> Bool
-    mutating func record(_ outcome: AttemptOutcome, for binding: ModelBinding, at now: Date)
+    /// Reserves the binding for one attempt, or returns `nil` if it may not be used now.
+    /// Returning `.probe` marks the probe in flight until its outcome is recorded.
+    mutating func beginAttempt(on binding: ModelBinding, at now: Date) -> AttemptReservation?
+    /// Records an attempt's outcome. `reservation` is what `beginAttempt` returned for that attempt
+    /// (`.normal` for `rejectionConfirmedByFallback`, which is recorded after the fact).
+    mutating func record(_ outcome: AttemptOutcome, for binding: ModelBinding, reservation: AttemptReservation, at now: Date)
     /// Forgets per-binding state for bindings that are no longer in the routing table.
     mutating func retain(only bindingIDs: Set<BindingID>)
 }
@@ -72,7 +83,9 @@ public protocol HealthTracking: Sendable {
 /// - A transient failure counts toward the breaker. At `failureThreshold` consecutive failures it opens
 ///   for an exponentially growing cool-down with equal jitter (half fixed, half random), so a fleet of
 ///   phones doesn't retry in lockstep. A `Retry-After` opens it immediately for at least that long.
-/// - After the cool-down exactly one request probes. Success closes the breaker; failure reopens it longer.
+/// - After the cool-down exactly one request probes. Only the probe's own outcome clears the probe slot or
+///   reopens the breaker for longer; a late result from an attempt that started before the breaker opened
+///   only moves the failure counter (a late success still closes the breaker, because it is evidence).
 /// - `modelUnavailable` retires the *model*, so every binding using it is skipped.
 /// - A plain rejection changes nothing. A rejection that a later candidate then served is evidence against
 ///   the binding; `quarantineThreshold` of them, with no success in between, quarantine it.
@@ -108,40 +121,43 @@ public struct BindingHealthBook: HealthTracking {
         return .available
     }
 
-    public mutating func beginAttempt(on binding: ModelBinding, at now: Date) -> Bool {
+    public mutating func beginAttempt(on binding: ModelBinding, at now: Date) -> AttemptReservation? {
         switch availability(of: binding, at: now) {
         case .available:
-            return true
+            return .normal
         case .probeAvailable:
             entries[binding.id, default: Entry()].probeInFlight = true
-            return true
+            return .probe
         case .coolingDown, .probeInFlight, .quarantined, .modelRetired:
-            return false
+            return nil
         }
     }
 
-    public mutating func record(_ outcome: AttemptOutcome, for binding: ModelBinding, at now: Date) {
+    public mutating func record(
+        _ outcome: AttemptOutcome,
+        for binding: ModelBinding,
+        reservation: AttemptReservation,
+        at now: Date
+    ) {
         var entry = entries[binding.id] ?? Entry()
+        let isProbe = reservation == .probe
+        if isProbe { entry.probeInFlight = false }
         switch outcome {
         case .success:
             entry = Entry()
         case .transientFailure(let retryAfter):
-            let wasProbing = entry.openUntil != nil
-            entry.probeInFlight = false
             entry.consecutiveFailures = min(entry.consecutiveFailures + 1, 1_000)
-            var cooldown: TimeInterval = 0
-            if wasProbing || entry.consecutiveFailures >= configuration.failureThreshold {
-                cooldown = nextCooldown(consecutiveFailures: entry.consecutiveFailures)
+            if isProbe || (entry.openUntil == nil && entry.consecutiveFailures >= configuration.failureThreshold) {
+                entry.openUntil = now.addingTimeInterval(nextCooldown(consecutiveFailures: entry.consecutiveFailures))
             }
             if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
-                cooldown = max(cooldown, min(retryAfter, configuration.maxRetryAfter))
+                let serverSays = now.addingTimeInterval(min(retryAfter, configuration.maxRetryAfter))
+                entry.openUntil = max(entry.openUntil ?? serverSays, serverSays)
             }
-            if cooldown > 0 { entry.openUntil = now.addingTimeInterval(cooldown) }
         case .modelUnavailable:
-            entry.probeInFlight = false
             if retiredModels.count < Self.maxRetiredModels { retiredModels.insert(binding.model) }
         case .rejected, .abandoned:
-            entry.probeInFlight = false
+            break
         case .rejectionConfirmedByFallback:
             entry.confirmedRejections = min(entry.confirmedRejections + 1, 1_000)
         }

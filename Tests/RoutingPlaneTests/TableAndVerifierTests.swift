@@ -142,6 +142,15 @@ final class VerifierTests: XCTestCase {
         }
     }
 
+    func testFutureSchemaWithADifferentShapeIsReportedAsUnsupportedSchema() throws {
+        let signer = TestSigner()
+        let future = Data(#"{"schema":2,"tiers":{"chat.fast":"claude-next"}}"#.utf8)
+        let envelope = SignedRoutingTable(keyID: signer.keyID, payload: future, signature: try signer.privateKey.signature(for: future))
+        XCTAssertThrowsError(try signer.verifier().verify(envelope)) {
+            XCTAssertEqual($0 as? TableVerificationError, .invalidTable(.unsupportedSchema(2)))
+        }
+    }
+
     func testInvalidTrustedKeyFailsAtConstruction() {
         XCTAssertThrowsError(try Ed25519TableVerifier(trustedKeys: ["k": Data([1, 2, 3])]))
     }

@@ -12,10 +12,10 @@ final class BindingHealthBookTests: XCTestCase {
 
     func testBreakerStaysClosedBelowThresholdAndOpensAtIt() {
         var health = book([0.0])
-        health.record(.transientFailure(retryAfter: nil), for: a, at: start)
-        health.record(.transientFailure(retryAfter: nil), for: a, at: start)
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start)
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start)
         XCTAssertEqual(health.availability(of: a, at: start), .available)
-        health.record(.transientFailure(retryAfter: nil), for: a, at: start)
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start)
         // Equal jitter with unit 0: half of the 2 s ceiling.
         XCTAssertEqual(health.availability(of: a, at: start), .coolingDown(until: start.addingTimeInterval(1)))
         XCTAssertEqual(health.availability(of: a, at: start.addingTimeInterval(1)), .probeAvailable)
@@ -24,7 +24,7 @@ final class BindingHealthBookTests: XCTestCase {
     func testCooldownIsNeverBelowHalfTheCeilingNorAboveTheCeiling() {
         for unit in [0.0, 0.25, 0.999_999, 1.0, -3, 7, Double.nan, Double.infinity] {
             var health = book([unit])
-            for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, at: start) }
+            for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
             guard case .coolingDown(let until) = health.availability(of: a, at: start) else {
                 return XCTFail("expected the breaker to be open for jitter \(unit)")
             }
@@ -36,49 +36,49 @@ final class BindingHealthBookTests: XCTestCase {
 
     func testOnlyOneProbeAtATimeAndAFailedProbeReopensForLonger() {
         var health = book([1.0])
-        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, at: start) }
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
         let later = start.addingTimeInterval(2)
-        XCTAssertTrue(health.beginAttempt(on: a, at: later))
+        XCTAssertEqual(health.beginAttempt(on: a, at: later), .probe)
         XCTAssertEqual(health.availability(of: a, at: later), .probeInFlight)
-        XCTAssertFalse(health.beginAttempt(on: a, at: later))
+        XCTAssertNil(health.beginAttempt(on: a, at: later))
 
-        health.record(.transientFailure(retryAfter: nil), for: a, at: later)
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .probe, at: later)
         // Fourth failure: exponent 1, ceiling 4 s, unit 1.0 → 4 s.
         XCTAssertEqual(health.availability(of: a, at: later), .coolingDown(until: later.addingTimeInterval(4)))
     }
 
     func testSuccessfulProbeClosesTheBreaker() {
         var health = book()
-        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, at: start) }
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
         let later = start.addingTimeInterval(10)
-        XCTAssertTrue(health.beginAttempt(on: a, at: later))
-        health.record(.success, for: a, at: later)
+        XCTAssertEqual(health.beginAttempt(on: a, at: later), .probe)
+        health.record(.success, for: a, reservation: .probe, at: later)
         XCTAssertEqual(health.availability(of: a, at: later), .available)
-        health.record(.transientFailure(retryAfter: nil), for: a, at: later)
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: later)
         XCTAssertEqual(health.availability(of: a, at: later), .available, "the failure count restarted from zero")
     }
 
     func testAbandonedProbeReleasesTheProbeSlot() {
         var health = book()
-        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, at: start) }
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
         let later = start.addingTimeInterval(10)
-        XCTAssertTrue(health.beginAttempt(on: a, at: later))
-        health.record(.abandoned, for: a, at: later)
+        XCTAssertEqual(health.beginAttempt(on: a, at: later), .probe)
+        health.record(.abandoned, for: a, reservation: .probe, at: later)
         XCTAssertEqual(health.availability(of: a, at: later), .probeAvailable)
     }
 
     func testRetryAfterOpensImmediatelyAndIsCapped() {
         var health = book()
-        health.record(.transientFailure(retryAfter: 30), for: a, at: start)
+        health.record(.transientFailure(retryAfter: 30), for: a, reservation: .normal, at: start)
         XCTAssertEqual(health.availability(of: a, at: start), .coolingDown(until: start.addingTimeInterval(30)))
 
         var capped = book()
-        capped.record(.transientFailure(retryAfter: 1_000_000), for: a, at: start)
+        capped.record(.transientFailure(retryAfter: 1_000_000), for: a, reservation: .normal, at: start)
         XCTAssertEqual(capped.availability(of: a, at: start), .coolingDown(until: start.addingTimeInterval(600)))
 
         for bogus in [Double.nan, Double.infinity, -5, 0] {
             var ignored = book()
-            ignored.record(.transientFailure(retryAfter: bogus), for: a, at: start)
+            ignored.record(.transientFailure(retryAfter: bogus), for: a, reservation: .normal, at: start)
             XCTAssertEqual(ignored.availability(of: a, at: start), .available, "Retry-After \(bogus)")
         }
     }
@@ -87,7 +87,7 @@ final class BindingHealthBookTests: XCTestCase {
         var health = book()
         let twin = binding("twin", model: "m1", parameters: ["speed": "fast"])
         let other = binding("other", model: "m2")
-        health.record(.modelUnavailable, for: a, at: start)
+        health.record(.modelUnavailable, for: a, reservation: .normal, at: start)
         XCTAssertEqual(health.availability(of: a, at: start), .modelRetired)
         XCTAssertEqual(health.availability(of: twin, at: start), .modelRetired)
         XCTAssertEqual(health.availability(of: other, at: start), .available)
@@ -96,21 +96,21 @@ final class BindingHealthBookTests: XCTestCase {
 
     func testPlainRejectionsNeverQuarantineButConfirmedOnesDo() {
         var health = book()
-        for _ in 0..<50 { health.record(.rejected, for: a, at: start) }
+        for _ in 0..<50 { health.record(.rejected, for: a, reservation: .normal, at: start) }
         XCTAssertEqual(health.availability(of: a, at: start), .available)
 
-        health.record(.rejectionConfirmedByFallback, for: a, at: start)
+        health.record(.rejectionConfirmedByFallback, for: a, reservation: .normal, at: start)
         XCTAssertEqual(health.availability(of: a, at: start), .available)
-        health.record(.rejectionConfirmedByFallback, for: a, at: start)
+        health.record(.rejectionConfirmedByFallback, for: a, reservation: .normal, at: start)
         XCTAssertEqual(health.availability(of: a, at: start), .quarantined)
         XCTAssertTrue(health.availability(of: a, at: start).isPermanent)
     }
 
     func testASuccessBetweenConfirmedRejectionsResetsTheEvidence() {
         var health = book()
-        health.record(.rejectionConfirmedByFallback, for: a, at: start)
-        health.record(.success, for: a, at: start)
-        health.record(.rejectionConfirmedByFallback, for: a, at: start)
+        health.record(.rejectionConfirmedByFallback, for: a, reservation: .normal, at: start)
+        health.record(.success, for: a, reservation: .normal, at: start)
+        health.record(.rejectionConfirmedByFallback, for: a, reservation: .normal, at: start)
         XCTAssertEqual(health.availability(of: a, at: start), .available)
     }
 
@@ -118,9 +118,9 @@ final class BindingHealthBookTests: XCTestCase {
         var health = book()
         let b = binding("b", model: "m2")
         let c = binding("c", model: "m3")
-        health.record(.rejectionConfirmedByFallback, for: b, at: start)
-        health.record(.rejectionConfirmedByFallback, for: b, at: start)
-        health.record(.modelUnavailable, for: c, at: start)
+        health.record(.rejectionConfirmedByFallback, for: b, reservation: .normal, at: start)
+        health.record(.rejectionConfirmedByFallback, for: b, reservation: .normal, at: start)
+        health.record(.modelUnavailable, for: c, reservation: .normal, at: start)
         health.retain(only: [a.id])
         XCTAssertEqual(health.availability(of: b, at: start), .available, "quarantine of a dropped binding is forgotten")
         XCTAssertEqual(health.availability(of: c, at: start), .modelRetired, "retirement is a fact about the model")
@@ -136,16 +136,43 @@ final class BindingHealthBookTests: XCTestCase {
         XCTAssertEqual(config.quarantineThreshold, 1)
     }
 
-    func testThousandsOfFailuresKeepTheCooldownAtTheCap() {
+    func testThousandsOfFailedProbesKeepTheCooldownAtTheCap() {
         var health = book([1.0])
         var now = start
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: now) }
         for _ in 0..<5_000 {
-            health.record(.transientFailure(retryAfter: nil), for: a, at: now)
-            now = now.addingTimeInterval(1)
+            now = now.addingTimeInterval(121)  // past the longest possible cool-down
+            guard let reservation = health.beginAttempt(on: a, at: now) else { return XCTFail("expected a probe") }
+            XCTAssertEqual(reservation, .probe)
+            health.record(.transientFailure(retryAfter: nil), for: a, reservation: reservation, at: now)
         }
         guard case .coolingDown(let until) = health.availability(of: a, at: now) else {
             return XCTFail("expected the breaker to be open")
         }
-        XCTAssertLessThanOrEqual(until.timeIntervalSince(now), 120)
+        XCTAssertEqual(until.timeIntervalSince(now), 120)
+    }
+
+    func testLateResultsFromAttemptsThatStartedBeforeTheBreakerOpenedDoNotTouchTheProbe() {
+        var health = book([0.5])
+        // A long request starts while the breaker is closed...
+        XCTAssertEqual(health.beginAttempt(on: a, at: start), .normal)
+        // ...three other requests fail and open the breaker for 1.5 s (ceiling 2 s, jitter 0.5).
+        for _ in 0..<3 { health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start) }
+        let openUntil = start.addingTimeInterval(1.5)
+        // A late failure from the same burst counts, but doesn't extend the cool-down.
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: start.addingTimeInterval(0.5))
+        XCTAssertEqual(health.availability(of: a, at: start), .coolingDown(until: openUntil))
+
+        let later = start.addingTimeInterval(10)
+        XCTAssertEqual(health.beginAttempt(on: a, at: later), .probe)
+        // The long request now ends in every non-success way. None of them may free the probe slot.
+        health.record(.abandoned, for: a, reservation: .normal, at: later)
+        health.record(.rejected, for: a, reservation: .normal, at: later)
+        health.record(.transientFailure(retryAfter: nil), for: a, reservation: .normal, at: later)
+        XCTAssertEqual(health.availability(of: a, at: later), .probeInFlight)
+        XCTAssertNil(health.beginAttempt(on: a, at: later), "a second concurrent probe must not be granted")
+
+        health.record(.success, for: a, reservation: .probe, at: later)
+        XCTAssertEqual(health.availability(of: a, at: later), .available)
     }
 }

@@ -58,12 +58,13 @@ private struct ForgetfulTracker: HealthTracking {
         inner.availability(of: binding, at: now)
     }
 
-    mutating func beginAttempt(on binding: ModelBinding, at now: Date) -> Bool {
+    mutating func beginAttempt(on binding: ModelBinding, at now: Date) -> AttemptReservation? {
         inner.beginAttempt(on: binding, at: now)
     }
 
-    mutating func record(_ outcome: AttemptOutcome, for binding: ModelBinding, at now: Date) {
-        inner.record(outcome == .modelUnavailable ? .transientFailure(retryAfter: nil) : outcome, for: binding, at: now)
+    mutating func record(_ outcome: AttemptOutcome, for binding: ModelBinding, reservation: AttemptReservation, at now: Date) {
+        inner.record(outcome == .modelUnavailable ? .transientFailure(retryAfter: nil) : outcome,
+                     for: binding, reservation: reservation, at: now)
     }
 
     mutating func retain(only bindingIDs: Set<BindingID>) {
